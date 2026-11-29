@@ -1,7 +1,7 @@
 [package]
 name = "cordblood-cli"
 description = "Unofficial read-only CLI for a Cord Blood Registry (CBR) client account: stored units, storage certificate, invoices, statements and payments (health-records/v1)."
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 # pk-cli-auth's vault lock uses File::try_lock (1.89).
 rust-version = "1.89"

@@ -386,7 +386,7 @@ fn billing(rest: &str, req: &Req, state: &Arc<Mutex<State>>) -> Resp {
                 json_resp(200, fixture("billing/profile.json"))
             } else if sql.contains("GetListFormQuery('14301'") && sql.contains("= 0000001 AND") {
                 json_resp(200, fixture("billing/form.json"))
-            } else if sql.contains("example_ledger_columns") && sql.contains("offset 0 rows") {
+            } else if sql.contains("example_ledger_columns") && !sql.contains("offset") {
                 json_resp(200, fixture("billing/ledger.json"))
             } else {
                 json_resp(404, r#"{"errors":[{"error_code":"NOT_FOUND"}]}"#)

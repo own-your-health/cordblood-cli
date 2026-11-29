@@ -18,10 +18,6 @@ use crate::http::{Answer, Client, Request};
 
 /// How many redirects the sign-in link may take, all on the billing host.
 const MAX_HOPS: usize = 5;
-/// The ledger's rows per page, as the query the portal's form returns asks.
-const PAGE: usize = 10;
-/// Pages read at most: a ledger with more is an error, not a short list.
-const MAX_PAGES: usize = 100;
 
 /// The billing portal's own first query: the signed-in user's billing
 /// profile.
@@ -167,6 +163,88 @@ pub fn parse_ledger(v: &Value) -> Result<Vec<Entry>, CliError> {
 /// How many rows the ledger holds, from its first row (`count_records`).
 fn count(v: &Value) -> Option<usize> {
     text(&v["queryResponse"][0], "count_records").and_then(|c| c.parse().ok())
+}
+
+/// An answer's field names and value types, two levels deep, with no
+/// values: what an error may say about a shape it did not expect.
+fn outline(v: &Value) -> String {
+    fn kind(v: &Value) -> &'static str {
+        match v {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+    fn fields(v: &Value, depth: usize) -> String {
+        match v {
+            Value::Object(m) => {
+                let inner: Vec<String> = m
+                    .iter()
+                    .map(|(k, x)| {
+                        if depth == 0 {
+                            format!("{k}: {}", kind(x))
+                        } else {
+                            format!("{k}: {}", fields(x, depth - 1))
+                        }
+                    })
+                    .collect();
+                format!("{{{}}}", inner.join(", "))
+            }
+            Value::Array(a) => match a.first() {
+                Some(x) if depth > 0 => format!("[{}; {}]", fields(x, depth - 1), a.len()),
+                _ => format!("array of {}", a.len()),
+            },
+            other => kind(other).to_string(),
+        }
+    }
+    fields(v, 3)
+}
+
+/// A file's `Data`: base64, standard or URL-safe, with any line breaks and
+/// any `data:…;base64,` prefix. The error says only what kinds of
+/// characters it held.
+fn decode_file(data: &str) -> Result<Vec<u8>, String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let body = match data.find(";base64,") {
+        Some(i) if data.starts_with("data:") => &data[i + 8..],
+        _ => data,
+    };
+    let clean: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
+        if let Ok(b) = engine.decode(&clean) {
+            return Ok(b);
+        }
+    }
+    let mut kinds = Vec::new();
+    for (name, hit) in [
+        ("line breaks", body.contains(['\r', '\n'])),
+        ("spaces", body.contains(' ')),
+        ("'-' or '_'", body.contains(['-', '_'])),
+        ("'%'", body.contains('%')),
+        (
+            "other symbols",
+            clean
+                .chars()
+                .any(|c| !c.is_ascii_alphanumeric() && !"+/=-_%".contains(c)),
+        ),
+    ] {
+        if hit {
+            kinds.push(name);
+        }
+    }
+    Err(format!(
+        "{} characters; {}",
+        clean.len(),
+        if kinds.is_empty() {
+            "letters, digits, '+', '/' and '=' only".to_string()
+        } else {
+            kinds.join(", ")
+        }
+    ))
 }
 
 fn upstream_shape(what: &str) -> CliError {
@@ -333,27 +411,13 @@ impl Session {
     }
 
     /// The ledger: the list form's query for the profile, then that query
-    /// page by page.
+    /// as it came back, which asks for every row at once.
     pub fn ledger(&mut self, profile: &str) -> Result<Vec<Entry>, CliError> {
         let form = self.query(&LEDGER_FORM.replace("{BILLING_PROFILE_ID}", profile))?;
         let sql = text(&form["queryResponse"][0], "query")
             .or_else(|| text(&form["queryResponse"][0], "QUERY"))
             .ok_or_else(|| upstream_shape("the ledger's form"))?;
-        let mut out = Vec::new();
-        for page in 0..MAX_PAGES {
-            let v = self.query(&paged(&sql, page)?)?;
-            let rows = parse_ledger(&v)?;
-            let got = rows.len();
-            let total = count(&v);
-            out.extend(rows);
-            if got < PAGE || total.is_some_and(|t| out.len() >= t) {
-                return Ok(out);
-            }
-        }
-        Err(CliError::Upstream(format!(
-            "the ledger has over {} rows",
-            PAGE * MAX_PAGES
-        )))
+        whole_ledger(&self.query(&sql)?)
     }
 
     /// An invoice's PDF and its file name.
@@ -375,11 +439,15 @@ impl Session {
         if text(f, "ErrorCode").is_some_and(|c| c != "0") {
             return Err(CliError::Upstream("BillingPlatform has no file for the invoice".into()));
         }
-        let data = f["Data"].as_str().ok_or_else(|| upstream_shape("an invoice's file"))?;
-        use base64::Engine;
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data.trim())
-            .map_err(|_| upstream_shape("an invoice's file"))?;
+        let shape = || {
+            CliError::Upstream(format!(
+                "BillingPlatform's answer for an invoice's file is not the shape this cordblood reads ({})",
+                outline(&v)
+            ))
+        };
+        let data = f["Data"].as_str().ok_or_else(shape)?;
+        let bytes = decode_file(data)
+            .map_err(|why| CliError::Upstream(format!("BillingPlatform's invoice file is not base64 ({why})")))?;
         pk_cli_documents::verify_pdf(&bytes)
             .map_err(|_| CliError::Upstream(format!("an invoice's file is not a PDF ({} bytes)", bytes.len())))?;
         let name = text(f, "FileName").unwrap_or_else(|| format!("invoice_{invoice}.pdf"));
@@ -387,16 +455,17 @@ impl Session {
     }
 }
 
-/// The form's query for page `page`: the portal's pager moves its offset.
-fn paged(sql: &str, page: usize) -> Result<String, CliError> {
-    let first = format!("offset 0 rows fetch next {PAGE} rows only");
-    if !sql.contains(&first) {
-        return Err(upstream_shape("the ledger's query"));
+/// The ledger's rows, refused when they are fewer than its `count_records`:
+/// a short ledger would misplace the balance.
+fn whole_ledger(v: &Value) -> Result<Vec<Entry>, CliError> {
+    let rows = parse_ledger(v)?;
+    match count(v) {
+        Some(total) if total != rows.len() => Err(CliError::Upstream(format!(
+            "the ledger answered {} of its {total} rows",
+            rows.len()
+        ))),
+        _ => Ok(rows),
     }
-    Ok(sql.replace(
-        &first,
-        &format!("offset {} rows fetch next {PAGE} rows only", page * PAGE),
-    ))
 }
 
 /// The `value` of the `<input name="…">` in a page.
@@ -468,11 +537,40 @@ mod tests {
     }
 
     #[test]
-    fn pages_move_the_offset_only() {
-        let q = "select 1 from t order by x offset 0 rows fetch next 10 rows only";
-        assert_eq!(paged(q, 0).unwrap(), q);
-        assert!(paged(q, 2).unwrap().ends_with("offset 20 rows fetch next 10 rows only"));
-        assert!(paged("select 1", 1).is_err());
+    fn an_outline_names_fields_and_types_only() {
+        let v = json!({"fileDownloadResponse": [{"FileName": "invoice_0000009.pdf", "Data": null, "ErrorCode": 0}]});
+        let o = outline(&v);
+        assert_eq!(
+            o,
+            "{fileDownloadResponse: [{FileName: string, Data: null, ErrorCode: number}; 1]}"
+        );
+        assert!(!o.contains("0000009"));
+    }
+
+    #[test]
+    fn file_data_decodes_with_line_breaks_and_either_alphabet() {
+        let want = b"%PDF-1.4 example??>".to_vec();
+        use base64::Engine;
+        let std = base64::engine::general_purpose::STANDARD.encode(&want);
+        let wrapped = format!("{}\r\n{}", &std[..8], &std[8..]);
+        assert_eq!(decode_file(&wrapped).unwrap(), want);
+        let url = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&want);
+        assert_eq!(decode_file(&url).unwrap(), want);
+        assert_eq!(
+            decode_file(&format!("data:application/pdf;base64,{std}")).unwrap(),
+            want
+        );
+        let e = decode_file("not base64!").unwrap_err();
+        assert!(e.contains("spaces") && e.contains("other symbols"), "{e}");
+    }
+
+    #[test]
+    fn a_short_ledger_is_refused() {
+        let mut v = fixture("ledger.json");
+        assert_eq!(whole_ledger(&v).unwrap().len(), 5);
+        v["queryResponse"].as_array_mut().unwrap().pop();
+        let e = whole_ledger(&v).unwrap_err().to_string();
+        assert!(e.contains("4 of its 5 rows"), "{e}");
     }
 
     #[test]
