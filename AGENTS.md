@@ -1,0 +1,63 @@
+# AGENTS.md — cordblood-cli
+
+`cordblood` reads a Cord Blood Registry (CBR) client account's own records
+(stored units, storage certificates, invoices and payments) for medrec
+(`medrec import --from cordblood`). Rust, on cli-common (`pk-cli-*`) and
+medical-common (`pk-med-*`), pinned to tags.
+
+## Layout
+
+| File | What it owns |
+|---|---|
+| `src/cli.rs` | The command tree |
+| `src/app.rs` | Dispatch; `profiles`, `config`, `info` |
+| `src/srp.rs` | Cognito's SRP-6a password proof (and the server half, for the tests) |
+| `src/cognito.rs` | The Cognito sign-in and renewal |
+| `src/http.rs` | The hosts, the test root override, one HTTP client |
+| `src/auth.rs` | `auth *`, and `Reader`: client API reads that renew the token |
+| `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
+| `src/cbr.rs` | The client API's answers: holder, enrollments, children, units; the certificate |
+| `src/billing.rs` | BillingPlatform: the sign-in link, the ledger, invoice PDFs |
+| `src/records.rs` | The FHIR mapping and the two records streams |
+| `src/read.rs` | `patients`, `units`, `payments`, `records export`, `documents` |
+| `docs/api.md` | Every request, how it was learned, and the traps |
+| `docs/fhir.md` | What each FHIR resource carries |
+
+## Medical data rules
+
+- Real records never reach tracked files, commits, pull requests or issues.
+  Tests and fixtures are synthetic: invented values, invented scenarios.
+- Field names, paths and codes CBR answers with are its contract and may
+  appear in fixtures. Which items there are, how many, and any date, name,
+  number or amount never come from a real answer.
+- No credential in argv or a log. The password reaches `cordblood` by
+  stdin, an environment variable, `op`, or a prompt.
+
+## Profiles
+
+Every command that uses a sign-in needs `--profile` (`CORDBLOOD_PROFILE`).
+There is no default, and a lone profile is never picked. The vault entry is
+the profile's name.
+
+## CBR
+
+Read `docs/api.md` before changing a request. Every refused sign-in counts
+toward the account's lock. Never retry a refused sign-in. A command signs in
+with the password at most once, and only after the refresh token is
+refused (`Reader`). Send only the requests the portal itself sends; in
+particular, no SQL of cordblood's own to BillingPlatform.
+
+## Tests are offline, always
+
+`cargo test` and `make verify` reach no CBR host and no keychain.
+`CORDBLOOD_KEYCHAIN_SERVICE` makes the vault a test one with its key in a
+file. `CORDBLOOD_TEST_ROOT` points every host at the mock in
+`tests/support`, on 127.0.0.1. Its Cognito checks the SRP proof, so a wrong
+password is refused there as it is at CBR. Nothing a test runs opens a
+window or a dialog.
+
+## Shipping
+
+`make verify` is the gate CI runs. `make dogfood` runs the black-box tests
+against an installed binary. Releases come from a `v*` tag
+(`.github/workflows/release.yml`).

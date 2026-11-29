@@ -1,0 +1,1 @@
+{"AuthenticationResult":{"AccessToken":"example-access-token","ExpiresIn":3600,"IdToken":"example-id-token","RefreshToken":"example-refresh-token","TokenType":"Bearer"},"ChallengeParameters":{}}
