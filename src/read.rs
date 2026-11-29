@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use pk_cli_core::{output, CliError};
 use pk_cli_documents::{fs_safe, Document, DownloadBatch, Paged, RangeArgs, SavedDocument, SkippedDocument};
 use pk_med_records::{create_export_file, Finished, RecordsExport};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::auth::Reader;
 use crate::billing::{Entry, Session};
@@ -172,9 +172,11 @@ fn patients(reader: &mut Reader, json: bool) -> Result<(), CliError> {
         let list = pk_med_records::patient_list(people.iter().map(Person::context).collect());
         output::json(&to_json(&list)?);
     } else {
-        for p in &people {
-            println!("{}\t{}\t{}", p.id(), p.role(), p.name());
-        }
+        let rows: Vec<Value> = people
+            .iter()
+            .map(|p| json!({"id": p.id(), "who": p.role(), "name": p.name()}))
+            .collect();
+        output::table(&rows);
     }
     Ok(())
 }
@@ -203,15 +205,10 @@ fn units(reader: &mut Reader, json: bool) -> Result<(), CliError> {
     } else if items.is_empty() {
         eprintln!("no stored units");
     } else {
-        for i in &items {
-            println!(
-                "{}\t{}\t{}\t{}",
-                i["id"].as_str().unwrap_or(""),
-                i["child"].as_str().unwrap_or(""),
-                i["kind"].as_str().unwrap_or(""),
-                i["status"].as_str().unwrap_or("")
-            );
-        }
+        output::table(&output::table_view(
+            &items,
+            &["id", "child", "kind", "container", "status", "stored_at"],
+        ));
     }
     Ok(())
 }
@@ -238,14 +235,10 @@ fn payments(reader: &mut Reader, json: bool) -> Result<(), CliError> {
     } else if items.is_empty() {
         eprintln!("no payments on the ledger");
     } else {
-        for i in &items {
-            println!(
-                "{}\t{}\t{}",
-                i["date"].as_str().unwrap_or(""),
-                i["amount"].as_str().unwrap_or(""),
-                i["method"].as_str().unwrap_or("")
-            );
-        }
+        output::table(&output::table_view(
+            &items,
+            &["date", "amount", "currency", "method", "id"],
+        ));
     }
     Ok(())
 }
