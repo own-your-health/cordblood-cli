@@ -135,13 +135,17 @@ cordblood sends only the queries the billing page itself sends:
 - `select GetListFormQuery('14301', …) as query from dual`, with the
   profile's id and every period (`1=1`), verbatim in `src/ledger-form.sql`.
   Its answer's `query` is the SQL that lists the ledger.
-- That SQL, as it comes back. It pages 10 rows at a time (`offset 0 rows
-  fetch next 10 rows only`). For page *n*, cordblood moves the offset as the
-  page's pager does, and changes nothing else. Each row's `count_records`
-  is the ledger's total.
+- That SQL, as it comes back, unchanged. With the form's `0,0` arguments it
+  has no `offset` or `fetch` clause and answers every row at once. Each
+  row's `count_records` is the ledger's total. An answer whose row count
+  differs from it, or whose rows carry no `count_records`, is refused
+  (exit 5), since the balance is placed from the whole ledger.
 - `GET /coopersurgical/rest/2.0/files/INVOICE/<TransactionId>/PdfFile`
   answers `fileDownloadResponse[0]`, with `FileName`, `Data` (the PDF in
-  base64) and `ErrorCode` (`0` when it worked).
+  base64), `ErrorCode` (`0` when it worked), `ErrorText` and
+  `ErrorElementField`. `Data` does not always decode as one unbroken
+  standard-base64 string. cordblood drops whitespace and a `data:…;base64,`
+  prefix, and reads either the standard or the URL-safe alphabet.
 
 The ledger's columns, by the aliases its SQL gives them:
 

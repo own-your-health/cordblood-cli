@@ -1,1 +1,1 @@
-{"queryResponse":[{"query":"select example_ledger_columns from ledger where profile = 0000001 order by C__38651_3__SORT ASC offset 0 rows fetch next 10 rows only"}]}
+{"queryResponse":[{"query":"select example_ledger_columns from ledger where profile = 0000001 order by C__38651_3__SORT ASC"}]}
