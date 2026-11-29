@@ -39,11 +39,19 @@ that is not yours.
 
 ## Install
 
-From a release (macOS arm64 or x86_64, Linux x86_64):
+From a release: pick the target for the machine, `aarch64-apple-darwin`
+(Apple silicon), `x86_64-apple-darwin` (Intel Mac) or
+`x86_64-unknown-linux-gnu`.
 
 ```sh
-gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$(uname -m | sed 's/arm64/aarch64/')-*"
+t=aarch64-apple-darwin
+gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t.tar.gz*" &&
+  shasum -a 256 -c "cordblood-$t.tar.gz.sha256" &&
+  tar -xzf "cordblood-$t.tar.gz" &&
+  mkdir -p ~/.local/bin && mv cordblood ~/.local/bin/
 ```
+
+`~/.local/bin` must be on `PATH`, or move the binary to a directory that is.
 
 Or from source, at a tag:
 
@@ -59,7 +67,7 @@ cargo install --git https://github.com/own-your-health/cordblood-cli --tag v0.1.
 cordblood profiles add parent
 # The password comes from stdin, an environment variable or 1Password;
 # never from the command line.
-op read "op://Private/CBR/password" | cordblood auth login --profile parent --username you@example.com --stdin
+cordblood auth login --profile parent --username-op "op://Private/CBR/username" --op "op://Private/CBR/password"
 cordblood patients list --profile parent           # the account holder and each child, with their ids
 cordblood units list --profile parent              # the stored units
 cordblood documents list --profile parent          # certificates and invoices

@@ -398,3 +398,18 @@ fn logout_removes_the_sign_in() {
     assert_eq!(v["session_removed"], true);
     w.cmd().args(["patients", "list", "--profile", "home"]).assert().code(3);
 }
+
+#[test]
+fn lists_print_a_headed_table() {
+    let w = World::signed_in();
+    for (args, header) in [
+        (["patients", "list"], "ID | RELATIONSHIP | NAME"),
+        (["units", "list"], "ID | CHILD | KIND | CONTAINER | STATUS | STORED_AT"),
+        (["payments", "list"], "ID | DATE | AMOUNT | CURRENCY | METHOD"),
+        (["documents", "list"], "ID | NAME | CATEGORY | FILE | DATE"),
+    ] {
+        let out = w.cmd().args(args).args(["--profile", "home"]).assert().success();
+        let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+        assert_eq!(text.lines().next(), Some(header), "{args:?}");
+    }
+}
