@@ -174,7 +174,7 @@ fn patients(reader: &mut Reader, json: bool) -> Result<(), CliError> {
     } else {
         let rows: Vec<Value> = people
             .iter()
-            .map(|p| json!({"id": p.id(), "who": p.role(), "name": p.name()}))
+            .map(|p| json!({"id": p.id(), "relationship": p.role(), "name": p.name()}))
             .collect();
         output::table(&rows);
     }
@@ -237,7 +237,7 @@ fn payments(reader: &mut Reader, json: bool) -> Result<(), CliError> {
     } else {
         output::table(&output::table_view(
             &items,
-            &["date", "amount", "currency", "method", "id"],
+            &["id", "date", "amount", "currency", "method"],
         ));
     }
     Ok(())

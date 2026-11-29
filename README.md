@@ -45,10 +45,13 @@ From a release: pick the target for the machine, `aarch64-apple-darwin`
 
 ```sh
 t=aarch64-apple-darwin
-gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t.tar.gz*"
-shasum -a 256 -c "cordblood-$t.tar.gz.sha256"
-tar -xzf "cordblood-$t.tar.gz" && mv cordblood ~/.local/bin/
+gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t.tar.gz*" &&
+  shasum -a 256 -c "cordblood-$t.tar.gz.sha256" &&
+  tar -xzf "cordblood-$t.tar.gz" &&
+  mkdir -p ~/.local/bin && mv cordblood ~/.local/bin/
 ```
+
+`~/.local/bin` must be on `PATH`, or move the binary to a directory that is.
 
 Or from source, at a tag:
 
