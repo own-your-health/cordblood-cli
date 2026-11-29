@@ -439,15 +439,13 @@ impl Session {
         if text(f, "ErrorCode").is_some_and(|c| c != "0") {
             return Err(CliError::Upstream("BillingPlatform has no file for the invoice".into()));
         }
-        let shape = || {
-            CliError::Upstream(format!(
-                "BillingPlatform's answer for an invoice's file is not the shape this cordblood reads ({})",
-                outline(&v)
-            ))
-        };
-        let data = f["Data"].as_str().ok_or_else(shape)?;
-        let bytes = decode_file(data)
-            .map_err(|why| CliError::Upstream(format!("BillingPlatform's invoice file is not base64 ({why})")))?;
+        let data = f["Data"]
+            .as_str()
+            .ok_or_else(|| upstream_shape(&format!("an invoice's file ({})", outline(&v))))?;
+        let bytes = decode_file(data).map_err(|why| {
+            CliError::Upstream(format!("BillingPlatform's invoice file is not base64 ({why})"))
+                .with_remedy("docs/api.md, \"Billing\"")
+        })?;
         pk_cli_documents::verify_pdf(&bytes)
             .map_err(|_| CliError::Upstream(format!("an invoice's file is not a PDF ({} bytes)", bytes.len())))?;
         let name = text(f, "FileName").unwrap_or_else(|| format!("invoice_{invoice}.pdf"));
@@ -455,16 +453,20 @@ impl Session {
     }
 }
 
-/// The ledger's rows, refused when they are fewer than its `count_records`:
-/// a short ledger would misplace the balance.
+/// The ledger's rows, refused when their number differs from the
+/// `count_records` the rows carry: the balance is placed from the whole
+/// ledger. Only an empty ledger may carry no count.
 fn whole_ledger(v: &Value) -> Result<Vec<Entry>, CliError> {
     let rows = parse_ledger(v)?;
     match count(v) {
+        None if rows.is_empty() => Ok(rows),
+        None => Err(upstream_shape("the ledger (no count_records)")),
         Some(total) if total != rows.len() => Err(CliError::Upstream(format!(
-            "the ledger answered {} of its {total} rows",
+            "the ledger answered {} rows, and its count_records says {total}",
             rows.len()
-        ))),
-        _ => Ok(rows),
+        ))
+        .with_remedy("docs/api.md, \"Billing\"")),
+        Some(_) => Ok(rows),
     }
 }
 
@@ -568,9 +570,23 @@ mod tests {
     fn a_short_ledger_is_refused() {
         let mut v = fixture("ledger.json");
         assert_eq!(whole_ledger(&v).unwrap().len(), 5);
+        let full = v.clone();
         v["queryResponse"].as_array_mut().unwrap().pop();
         let e = whole_ledger(&v).unwrap_err().to_string();
-        assert!(e.contains("4 of its 5 rows"), "{e}");
+        assert!(e.contains("answered 4 rows") && e.contains("says 5"), "{e}");
+        let mut extra = full.clone();
+        let row = extra["queryResponse"][0].clone();
+        extra["queryResponse"].as_array_mut().unwrap().push(row);
+        assert!(whole_ledger(&extra).is_err());
+        let mut uncounted = full;
+        for r in uncounted["queryResponse"].as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("count_records");
+        }
+        assert!(whole_ledger(&uncounted)
+            .unwrap_err()
+            .to_string()
+            .contains("no count_records"));
+        assert!(whole_ledger(&json!({"queryResponse": []})).unwrap().is_empty());
     }
 
     #[test]

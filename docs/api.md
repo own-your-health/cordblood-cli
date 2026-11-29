@@ -137,9 +137,9 @@ cordblood sends only the queries the billing page itself sends:
   Its answer's `query` is the SQL that lists the ledger.
 - That SQL, as it comes back, unchanged. With the form's `0,0` arguments it
   has no `offset` or `fetch` clause and answers every row at once. Each
-  row's `count_records` is the ledger's total; an answer with fewer rows
-  than that is refused (exit 5), since the balance is placed from the
-  whole ledger.
+  row's `count_records` is the ledger's total. An answer whose row count
+  differs from it, or whose rows carry no `count_records`, is refused
+  (exit 5), since the balance is placed from the whole ledger.
 - `GET /coopersurgical/rest/2.0/files/INVOICE/<TransactionId>/PdfFile`
   answers `fileDownloadResponse[0]`, with `FileName`, `Data` (the PDF in
   base64), `ErrorCode` (`0` when it worked), `ErrorText` and

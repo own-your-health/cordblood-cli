@@ -56,7 +56,7 @@ gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t
 Or from source, at a tag:
 
 ```sh
-cargo install --git https://github.com/own-your-health/cordblood-cli --tag v0.1.0 --locked
+cargo install --git https://github.com/own-your-health/cordblood-cli --tag v0.1.1 --locked
 ```
 
 `cordblood self-update` moves to the newest release.
