@@ -1,0 +1,13 @@
+{
+  "config": {
+    "profiles": {
+      "adult1": {},
+      "adult2": {}
+    }
+  },
+  "vault": {
+    "2e8b35cb8a2c2e5e62edcdc5d19ad371e24992e49f7f3ab52b980beced8c0608.pkv": "UEtWMYJnmvgQgq25aWqsk/5FNYN8tyazqu4Wbq6tqkGaChhMvSO9MrgFFkQvgxqNhckLRydwVlkirMTTE+DZMleyBHyodxme02TpLbK38/eS8kTkOR1za//7pLZSsuyAU0fNb839ScX9EHazuYQ2gXLfjShQGl3bvCdzcSVh/DNsr3qfDQSfVl+3CPUVmiz+GNTL1fb/F2S2pRXmRLjXyWdOVOg6141ek01yQaCbHFBGlqBGb/FPyB7kqrsdCnzcIF+IokJ3dENlBdel44kfSjPf+huIEZyHYbRMF84foA8HRqqpE/YYoCFpjDaEN72KAdvJmYi05Bt5YipHzVZbushljli/WNLpJlbuTECgl6uI56eTzUe5wYFWxefTTF18ddigyMSIvfmiZsHghuRaBz6d4O89OaF6Beo2aFE=",
+    "fa8e526192b0c0e4632e24d1b688888e66b8eb1774caa9a8f84e8061c910121d.pkv": "UEtWMVesY/ycnR2cNTabfQdepCSSTTKAm/89IsyH6sYCjhnbkdV7/vhmxvrvc1erFYe8Sxl/OpFX/JjoTPAU1SAHjBUSFiVlKgUqhzhTxfFxJAPd+eT078SP3Ql67uzfRxfqobnRVTgb9md2XvJlLtpWsrwKXB27He7d22QE9UiC5GMaDBiP1Ee4n7Prx07QQKe5TuiKvPZJmafk92WlwaT22XqmiEAYFLWsyjRts2hWJ3t4n0g5oFVHN3GruAPW7ggrsBbP8xxl4XuNN2W4TaYn4F9PV1J/LACyxJUH/mdAbL48ZbjOy8uxvpGJK6sxYQfG1I6qNCvGobZcsPHfaQKC84Dz0a/tX4CENpMaLsa2usHhXF4nMv0QMpuVh9CziQZ+CAPNBRphyC3vNoOKrm0dmKP+ktKc06P+mE8="
+  },
+  "vault_key": "{\"format\":1,\"key\":\"abababababababababababababababababababababababababababababababab\"}"
+}

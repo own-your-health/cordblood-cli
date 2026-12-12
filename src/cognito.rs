@@ -57,7 +57,7 @@ fn refused(a: &Answer, step: &str) -> CliError {
             "CBR's sign-in refused the email or password ({kind})"
         ))
         .because(Reason::CredentialRefused)
-        .with_remedy("check the password at clients.cordblood.com, then `cordblood auth login --overwrite`; each refusal counts toward the account's lock"),
+        .with_remedy("check the password at clients.cordblood.com, then `cordblood auth login --profile <NAME> --username <EMAIL> --overwrite`; each refusal counts toward the account's lock"),
         "PasswordResetRequiredException" | "UserNotConfirmedException" => {
             CliError::Auth(format!("CBR's sign-in needs the account holder at clients.cordblood.com first ({kind})"))
                 .because(Reason::CredentialRefused)

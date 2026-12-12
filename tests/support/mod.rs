@@ -43,6 +43,7 @@ pub struct State {
     pending: Option<(BigUint, String)>,
     /// Every request line, in order.
     pub requests: Vec<String>,
+    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// The invoice file answers 500.
     pub invoice_broken: bool,
 }
@@ -63,7 +64,8 @@ impl Mock {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                handle(stream, &shared, &r);
+                let (shared, r) = (shared.clone(), r.clone());
+                std::thread::spawn(move || handle(stream, &shared, &r));
             }
         });
         Mock { root, state }
@@ -91,6 +93,13 @@ impl Mock {
 
     pub fn billing_sign_ins(&self) -> usize {
         self.state.lock().unwrap().billing_sign_ins
+    }
+
+    /// What another cordblood does while the next request is being answered. It runs
+    /// on the mock's thread, where a failed assertion fails no test: send what it
+    /// found back.
+    pub fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().meanwhile = Some(Box::new(change));
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -195,6 +204,10 @@ fn redirect(to: &str) -> Resp {
 
 fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
     let Some(req) = read_req(&mut stream) else { return };
+    let meanwhile = state.lock().unwrap().meanwhile.take();
+    if let Some(change) = meanwhile {
+        change();
+    }
     state
         .lock()
         .unwrap()

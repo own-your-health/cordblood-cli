@@ -35,9 +35,17 @@ medical-common (`pk-med-*`), pinned to tags.
 
 ## Profiles
 
-Every command that uses a sign-in needs `--profile` (`CORDBLOOD_PROFILE`).
-There is no default, and a lone profile is never picked. The vault entry is
-the profile's name.
+Every command that uses a sign-in needs `--profile`
+(`pk_med_records::require_profile`, medical-common DESIGN.md §1.1). There is no
+default, no environment variable names one, and a lone one is never picked: a
+missing one is exit 2 naming the configured ones.
+
+The vault entry is the bare storage name (`StoredProfile::storage()`), never the
+profile's name, which a rename changes. Every write and removal of a sign-in
+goes through `LoginStore::lock`, which is not re-entrant. A read stores its
+sign-in back with `put_back` only, over the sign-in it started with. Only
+`Held::Lost` may be replaced or removed unread: an error is a keychain that did
+not give the key, and stops a command with nothing changed.
 
 ## CBR
 
@@ -55,6 +63,9 @@ file. `CORDBLOOD_TEST_ROOT` points every host at the mock in
 `tests/support`, on 127.0.0.1. Its Cognito checks the SRP proof, so a wrong
 password is refused there as it is at CBR. Nothing a test runs opens a
 window or a dialog.
+
+`tests/profile_required.rs` has every command, with whether it needs a login
+(pk-med-records' `command_tests!`). A new command is added to its table.
 
 ## Shipping
 
