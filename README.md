@@ -53,10 +53,10 @@ gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t
 
 `~/.local/bin` must be on `PATH`, or move the binary to a directory that is.
 
-Or from source, at a tag:
+Or from source:
 
 ```sh
-cargo install --git https://github.com/own-your-health/cordblood-cli --tag v0.1.1 --locked
+cargo install --git https://github.com/own-your-health/cordblood-cli --locked
 ```
 
 `cordblood self-update` moves to the newest release.
@@ -136,7 +136,9 @@ bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
 
 A command that renews its sign-in, or reads with it, stores it back only over
 the one it started with: never over a newer sign-in, and not for a profile that
-was removed meanwhile. When it cannot, the command goes on with a warning.
+was removed meanwhile. In those two cases it stores nothing and says nothing.
+When storing fails for another reason, such as a lock held too long, the
+command goes on with a warning.
 
 ## Upgrading
 

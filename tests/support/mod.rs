@@ -44,6 +44,8 @@ pub struct State {
     /// Every request line, in order.
     pub requests: Vec<String>,
     pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    /// Requests whose path holds the first are answered this much later.
+    pub slow: Option<(&'static str, std::time::Duration)>,
     /// The invoice file answers 500.
     pub invoice_broken: bool,
 }
@@ -207,6 +209,10 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
     let meanwhile = state.lock().unwrap().meanwhile.take();
     if let Some(change) = meanwhile {
         change();
+    }
+    let slow = state.lock().unwrap().slow;
+    if let Some((_, by)) = slow.filter(|(path, _)| req.path.contains(path)) {
+        std::thread::sleep(by);
     }
     state
         .lock()

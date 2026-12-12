@@ -199,27 +199,14 @@ pub fn logout(profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), Cl
 
 /// `profiles remove`: the profile's sign-in; `drop_entry` takes the profile out
 /// of the config under the lock. A vault key is not needed.
-pub fn remove_login(gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
-    remove_from(&LoginStore::open()?, gone, drop_entry)
-}
-
-/// [`remove_login`] over `store`.
-fn remove_from(store: &LoginStore, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
+pub fn remove_login(store: &LoginStore, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
     store.reachable()?;
     store.lock.forget_then(|| store.delete(gone), drop_entry).map(drop)
 }
 
-pub fn leftovers(args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
-    LoginStore::open()?.leftovers(args, found)
-}
-
-pub fn remove_leftover(left: &Leftover) -> Result<(), CliError> {
-    remove_leftover_from(&LoginStore::open()?, left)
-}
-
-/// [`remove_leftover`] over `store`: refused, with nothing changed, when the
+/// `profiles leftovers --remove`: refused, with nothing changed, when the
 /// vault's key was not given or is lost.
-fn remove_leftover_from(store: &LoginStore, left: &Leftover) -> Result<(), CliError> {
+pub fn remove_leftover(store: &LoginStore, left: &Leftover) -> Result<(), CliError> {
     store.read_key()?;
     store.remove_leftover(left)
 }
@@ -303,6 +290,8 @@ pub struct Reader {
 /// as it went, so a failure is a warning, once per run.
 #[derive(Default)]
 struct WriteBacks {
+    /// `--quiet`: the warning is left out.
+    quiet: bool,
     warned: bool,
     /// Another process kept the lock for the whole wait. Waiting again after
     /// every request could hold the run up for minutes, so it writes no more.
@@ -319,7 +308,7 @@ impl WriteBacks {
             // The kind of a lock that was held, and of a keychain out of reach,
             // which a later write in this run does not get past either.
             self.lock_held = matches!(e.base(), CliError::Upstream(_));
-            if !self.warned {
+            if !self.warned && !self.quiet {
                 eprintln!("warning: the sign-in's changes were not stored: {}", e.message());
                 self.warned = true;
             }
@@ -339,7 +328,10 @@ impl Reader {
             config,
             profile: profile.clone(),
             seen: login.seen(),
-            write_backs: WriteBacks::default(),
+            write_backs: WriteBacks {
+                quiet,
+                ..Default::default()
+            },
             login,
             http: Client::new()?,
             endpoints: Endpoints::current()?,
@@ -725,7 +717,7 @@ mod tests {
             browser_profile: false,
             files: 0,
         };
-        let leftover = || remove_leftover_from(&open(), &left);
+        let leftover = || remove_leftover(&open(), &left);
         for name in ["adult1", "adult2"] {
             open().put(&stored(name), &dummy()).unwrap();
         }
@@ -743,7 +735,7 @@ mod tests {
                 dropped.set(dropped.get() + 1);
                 Ok(())
             };
-            remove_from(&open(), &stored("adult1"), &drop_entry)
+            remove_login(&open(), &stored("adult1"), &drop_entry)
         };
         let refusals = Refusal::ALL.map(Some).into_iter().chain([None]);
         for (how, code) in refusals.zip([1, 3, 3, 5]) {

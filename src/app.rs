@@ -1,6 +1,8 @@
 //! The command dispatch, and the commands that read no record: `profiles`,
 //! `config`, `info`, `completions`, `self-update`.
 
+use std::cell::OnceCell;
+
 use clap::{CommandFactory, Parser};
 use pk_cli_config::profile::command::{run_without_adopt, update_in, Change, DropEntry, ProfileHost};
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
@@ -14,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::cli::*;
+use crate::session::LoginStore;
 
 const REPO: &str = "own-your-health/cordblood-cli";
 /// `info`'s profiles: health-records/v1 and documents/v1.
@@ -138,7 +141,7 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
         }
         Command::Profiles(cmd) => {
             ctx.no_profile("profiles")?;
-            run_without_adopt(cmd, &Host(&ctx), &cli.common)
+            run_without_adopt(cmd, &Host::new(&ctx), &cli.common)
         }
         Command::Config(cmd) => {
             ctx.no_profile("config")?;
@@ -204,7 +207,28 @@ pub(crate) fn configured(store: &ConfigStore) -> Result<Profiles, CliError> {
 
 /// What cordblood keeps for a profile beside its config entry: the vault entry,
 /// under its storage name.
-struct Host<'a>(&'a Ctx<'a>);
+struct Host<'a> {
+    ctx: &'a Ctx<'a>,
+    /// Opened once: `profiles leftovers --remove` lists and then deletes, and
+    /// the vault key read for the one serves the other.
+    logins: OnceCell<LoginStore>,
+}
+
+impl<'a> Host<'a> {
+    fn new(ctx: &'a Ctx<'a>) -> Host<'a> {
+        Host {
+            ctx,
+            logins: OnceCell::new(),
+        }
+    }
+
+    fn logins(&self) -> Result<&LoginStore, CliError> {
+        if self.logins.get().is_none() {
+            let _ = self.logins.set(LoginStore::open()?);
+        }
+        Ok(self.logins.get().expect("set above"))
+    }
+}
 
 impl ProfileHost for Host<'_> {
     type Help = crate::cli::Help;
@@ -212,7 +236,7 @@ impl ProfileHost for Host<'_> {
         BIN
     }
     fn load(&self) -> Result<Profiles, CliError> {
-        configured(&self.0.store)
+        configured(&self.ctx.store)
     }
     fn save(&self, profiles: &Profiles) -> Result<(), CliError> {
         self.update(&mut |now| {
@@ -221,16 +245,16 @@ impl ProfileHost for Host<'_> {
         })
     }
     fn update(&self, change: Change<'_>) -> Result<(), CliError> {
-        update_in(&self.0.store, |cfg: &mut Config| &mut cfg.profiles, change)
+        update_in(&self.ctx.store, |cfg: &mut Config| &mut cfg.profiles, change)
     }
     fn remove_data(&self, gone: &StoredProfile, drop_entry: DropEntry<'_>) -> Result<(), CliError> {
-        crate::auth::remove_login(gone, drop_entry)
+        crate::auth::remove_login(self.logins()?, gone, drop_entry)
     }
     fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
-        crate::auth::leftovers(args, found)
+        self.logins()?.leftovers(args, found)
     }
     fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
-        crate::auth::remove_leftover(left)
+        crate::auth::remove_leftover(self.logins()?, left)
     }
 }
 
@@ -261,5 +285,49 @@ fn config(ctx: &Ctx, cmd: &ConfigCmd) -> Result<(), CliError> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The vault key read for the listing, bounded by `--wait`, is the one the
+    /// removal uses: a person answers one dialog.
+    #[test]
+    fn removing_a_leftover_reads_the_vaults_key_once() {
+        let dir = std::env::temp_dir().join(format!("cordblood-host-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"profiles":{"adult1":{}}}"#).unwrap();
+        let keys = std::sync::Arc::new(pk_cli_auth::vault::MemoryKeys::new());
+        let vault = || pk_cli_auth::vault::Vault::new(keys.clone(), dir.join("vault"));
+        for entry in ["adult1", "adult2"] {
+            vault().put(entry, &pk_cli_secrets::Secret::new("dummy")).unwrap();
+        }
+        let reads = keys.reads();
+        let line = [
+            "cordblood",
+            "--quiet",
+            "--config",
+            config.to_str().unwrap(),
+            "profiles",
+            "leftovers",
+        ];
+        let cli = Cli::parse_from(line.into_iter().chain(["--remove", "adult2", "--force", "--wait", "5"]));
+        let Command::Profiles(cmd) = &cli.command else {
+            panic!("not profiles")
+        };
+        let ctx = Ctx {
+            cli: &cli,
+            store: store(&cli),
+        };
+        let host = Host::new(&ctx);
+        assert!(host.logins.set(LoginStore::with_vault(vault())).is_ok());
+        run_without_adopt(cmd, &host, &cli.common).unwrap();
+        assert_eq!(vault().names().unwrap(), ["adult1"]);
+        assert_eq!(keys.reads(), reads + 2, "the removal's one, and this test's");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
