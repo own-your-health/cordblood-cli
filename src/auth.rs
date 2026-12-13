@@ -500,7 +500,17 @@ impl Reader {
     /// `config` says, when a change of the sign-in is kept, whether the profile
     /// is still there.
     pub fn open(config: ConfigStore, profile: &StoredProfile, quiet: bool) -> Result<Reader, CliError> {
-        let store = LoginStore::open()?;
+        Reader::over(LoginStore::open()?, Endpoints::current()?, config, profile, quiet)
+    }
+
+    /// [`open`](Self::open) with the sign-ins of `store`, at `endpoints`: a test's.
+    fn over(
+        store: LoginStore,
+        endpoints: Endpoints,
+        config: ConfigStore,
+        profile: &StoredProfile,
+        quiet: bool,
+    ) -> Result<Reader, CliError> {
         let login = store.load(profile)?;
         Ok(Reader {
             store,
@@ -513,7 +523,7 @@ impl Reader {
             },
             login,
             http: Client::new()?,
-            endpoints: Endpoints::current()?,
+            endpoints,
             quiet,
             signed_in: false,
             renewal: RunRenewal::default(),
@@ -728,7 +738,13 @@ impl Reader {
                     let now = crate::time::now();
                     www2.set(stored.guard.blocked(now).or(stored.www2_guard.blocked(now)).is_some());
                     if let Some(b) = stored.guard.blocked(now) {
-                        return Err(blocked(profile, b));
+                        let e = blocked(profile, b);
+                        return Err(match sender {
+                            Sender::Run => e,
+                            // `auth retry` asks for this one only while CBR has no
+                            // record: another command got it since.
+                            Sender::Person(_) => refused_meanwhile(e),
+                        });
                     }
                     let send = |l: &Login| {
                         www2.set(true);
@@ -762,6 +778,20 @@ fn fresh(login: &Login) -> bool {
 
 fn held_token(login: &Login) -> Option<String> {
     login.id_token.as_ref().map(|t| t.expose().to_string())
+}
+
+/// What [`send_password`] says when another record is there than the one a person
+/// was asked about, for CBR's record under a retry of the certificates' sign-in.
+fn refused_meanwhile(now: CliError) -> CliError {
+    let e = CliError::Other(format!(
+        "another command tried the stored password since this was asked, so nothing was sent: {}",
+        now.message()
+    ))
+    .because(Reason::Provider("password_state_changed"));
+    match now.remedy() {
+        Some(remedy) => e.with_remedy(remedy),
+        None => e,
+    }
 }
 
 /// Where the stored password goes, each with a record of its own.
@@ -1141,5 +1171,56 @@ mod tests {
         let held = RefreshLock::at(lock.path()).hold(|| Ok([write(|| Ok(true)), write(|| Ok(true))]));
         assert_eq!(held.unwrap(), [(3, false, true); 2]);
         assert_eq!(write(|| Ok(true)), (3, false, true));
+    }
+
+    /// `auth retry` asked about the certificates' sign-in, and another command got
+    /// the password refused by CBR before the answer: that state is new, so it is
+    /// exit 1 with nothing sent. A run on the same record is exit 3.
+    #[test]
+    fn a_certificates_retry_stops_when_cbr_refused_meanwhile() {
+        let dir = temp_dir("meanwhile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"profiles":{"adult1":{}}}"#).unwrap();
+        let config = ConfigStore::new(BIN).with_override(Some(config)).with_lock_dir(&dir);
+        let keys = Arc::new(MemoryKeys::new());
+        let open = || LoginStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+        let on_record = |why: &str| -> PasswordGuard {
+            let at = crate::time::now_rfc3339();
+            serde_json::from_value(json!({ "password_block": { "why": why, "at": at } })).unwrap()
+        };
+        let asked = Login {
+            www2_guard: on_record("outcome_unknown"),
+            ..dummy()
+        };
+        let profile = stored("adult1");
+        open().put(&profile, &asked).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let endpoints = Endpoints {
+            cognito: at.clone(),
+            api: at.clone(),
+            www2: at.clone(),
+            billing: at,
+        };
+        let mut reader = Reader::over(open(), endpoints, config, &profile, true).unwrap();
+        let block = reader.login.www2_guard.record().cloned().unwrap();
+
+        let refused = Login {
+            guard: on_record("refused"),
+            www2_guard: on_record("outcome_unknown"),
+            ..dummy()
+        };
+        open().put(&profile, &refused).unwrap();
+        let e = reader.new_user_token(Sender::Person(&block)).map(drop).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert_eq!(e.reason(), Some(Reason::Provider("password_state_changed")), "{e}");
+        assert!(e.message().contains("refused"), "{e}");
+        assert!(e.remedy().unwrap().contains("auth login --overwrite"), "{e}");
+        let e = reader.new_user_token(Sender::Run).map(drop).unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (3, Some(Why::Refused.reason())), "{e}");
+        assert!(listener.accept().is_err(), "something was sent");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

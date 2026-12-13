@@ -11,6 +11,9 @@
   --all` nor a child's `records export`.** It is in `skipped` with the reason and
   what to do, and the exit code is 0. A refused certificate was exit 3 with
   nothing after it.
+- **Breaking: `auth status --json` can have `authenticated` and `renews_itself`
+  false with a sign-in stored**: once the refresh token was refused and the
+  password is held back. Both were true whenever a sign-in was stored.
 - Fixed: a stored password that did not sign in was sent again by every later
   command, which can lock the account. What came of a try is now kept beside the
   password. After one of the three reasons above no later command sends it (exit
@@ -26,8 +29,6 @@
   with the same password as well.
 - `auth status` has `password_block` and `certificate_block` (`reason`, `at`, and
   `again_at` where a command may try once more) while there is a record.
-  `authenticated` and `renews_itself` are false once the refresh token was refused
-  and the password is held back.
 - Fixed: two commands at once could write an older token over a newer one, and
   send an old password while `auth login` stored a new one. A renewal now runs
   under the lock and reads the stored sign-in again there. After a read only its
