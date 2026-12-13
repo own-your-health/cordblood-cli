@@ -12,6 +12,5 @@ pub mod http;
 pub mod read;
 pub mod records;
 pub mod session;
-pub mod source;
 pub mod srp;
 pub mod time;

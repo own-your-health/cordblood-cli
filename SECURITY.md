@@ -18,7 +18,7 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   too, over HTTPS, and cordblood does so only when it reads a certificate.
 - It sends the requests CBR's own portal sends. `cordblood api` is held to
   GET, under the client API's root, and checked before anything is sent.
-- It stores one vault entry per profile: the email, the password, the
+- It stores one vault entry per profile, named by its storage name: the email, the password, the
   refresh token, the ID token with its expiry, and two times. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/cordblood/vault/`, with one key in the keychain (service
@@ -26,9 +26,19 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - A secret never goes on a command line or into a log. No error quotes an
   answer's body. The billing sign-in link, which signs in whoever opens it,
   is kept in memory only.
-- The config file (`0600`) holds the profile names: no secret, no email,
+- The config file (`0600`) holds the profile names and their storage names: no secret, no email,
   no record.
-- `auth logout`, `profiles remove` and `auth reset` remove what they name.
+- Every write and removal of a sign-in holds one lock,
+  `~/.config/cordblood/token-refresh.lock`. A command stores a renewed sign-in only
+  over the one it started with.
+- `auth logout` and `profiles remove` remove what they name and need no vault
+  key. With the keychain out of reach both stop with nothing removed. `auth
+  reset` removes every sign-in and the vault key, for every `--config`, since
+  all of them share the vault. `profiles leftovers` lists what is kept under a
+  storage name that no profile in the config has, and `--remove` deletes it
+  after asking. CBR is not told of a removal.
+- A keychain dialog that is denied stops `auth login` before the password is
+  read, with nothing changed. While it is open, the command waits.
 
 ## What cordblood never does
 

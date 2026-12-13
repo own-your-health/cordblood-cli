@@ -53,10 +53,10 @@ gh release download --repo own-your-health/cordblood-cli --pattern "cordblood-$t
 
 `~/.local/bin` must be on `PATH`, or move the binary to a directory that is.
 
-Or from source, at a tag:
+Or from source:
 
 ```sh
-cargo install --git https://github.com/own-your-health/cordblood-cli --tag v0.1.1 --locked
+cargo install --git https://github.com/own-your-health/cordblood-cli --locked
 ```
 
 `cordblood self-update` moves to the newest release.
@@ -76,9 +76,8 @@ cordblood payments list --profile parent
 cordblood records export --profile parent --patient <ID> --ndjson | medrec import --from cordblood
 ```
 
-Every command that reads the account needs `--profile` (or
-`CORDBLOOD_PROFILE`). There is no default profile, and a lone profile is
-never picked. Every command takes `--json`.
+Every command that uses a sign-in needs `--profile`. There is no default
+profile, no environment variable names one, and a lone profile is never picked. Every command takes `--json`.
 
 ## Records
 
@@ -99,7 +98,7 @@ A bill and the units it pays storage for share the enrollment number
 | Command | |
 |---|---|
 | `auth login\|status\|logout\|reset` | the sign-in, kept in an encrypted vault whose key is in the keychain |
-| `profiles list\|add\|remove` | one profile per CBR account |
+| `profiles list\|add\|rename\|remove\|leftovers` | one profile per CBR account (profile-list/v1, profile-change/v1, profile-leftovers/v1, profile-leftover-removed/v1) |
 | `patients list` | the account holder and each child (patient-list/v1) |
 | `units list` | the stored units (unit-list/v1) |
 | `payments list` | the payments on the ledger (payment-list/v1) |
@@ -108,8 +107,62 @@ A bill and the units it pays storage for share the enrollment number
 | `api GET <PATH>` | one read of CBR's client API, as it answers |
 | `config path\|show`, `self-update`, `completions`, `info` | the family's standard commands |
 
-Exit codes: 0 ok, 2 usage, 3 sign-in, 4 not found, 5 CBR failed,
-6 confirmation needed.
+| Exit code | When |
+| --- | --- |
+| 0 | ok |
+| 1 | other errors. From the keychain: the vault's key is lost (`cordblood auth reset`), what is stored does not read (`cordblood auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 2 | usage |
+| 3 | no sign-in is stored, or CBR refused it. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 4 | not found |
+| 5 | CBR or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another cordblood held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
+| 6 | a destructive command (`auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+## Profiles
+
+What cordblood keeps for a profile is its sign-in, the vault entry `<storage name>`.
+
+A storage name is a profile's own and never changes: the name the profile was
+added with, or for one added since `profiles rename` came, that name and 16
+random hex digits (`storage_name` in the config). So a profile removed and
+added again, or a config made anew, starts signed out.
+
+`profiles leftovers` lists what is kept that no profile in this config has, and
+`--remove <STORAGE_NAME>` deletes one after asking. Another `--config` of yours
+may still use a listed one.
+
+`medrec refresh` finds a source's login by the profile's name. After a rename,
+bind the source again: `medrec --profile <FOLDER> refresh add --source <ID>
+--provider-profile <NEW NAME>`.
+
+A command that renews its sign-in, or reads with it, stores it back only over
+the one it started with: never over a newer sign-in, and not for a profile that
+was removed meanwhile. In those two cases it stores nothing and says nothing.
+When storing fails for another reason, such as a lock held too long, the
+command goes on with a warning.
+
+## Upgrading
+
+Nothing to do for sign-ins: the profiles you have keep their names,
+sign-ins and settings. Scripts change where they relied on one of these:
+
+- `CORDBLOOD_PROFILE` is not read. Pass `--profile`.
+- `profiles add` and `profiles remove` print `profile-change/v1`.
+- `profiles add` of a configured profile is exit 2 (it was 0), and `profiles
+  remove` of one that is not is exit 2 (it was 4). A setup step that may run
+  twice checks `profiles list --json` first.
+- A keychain that is out of reach (the process outlived its login session, or
+  runs with another HOME) is exit 5 (it was 1), with `error.reason`
+  `keychain_unreachable`. A vault key that was not given is exit 1 as before,
+  now with `error.reason` `key_not_read`.
+- `auth login` asks the keychain before it reads the password.
+- A read whose renewed sign-in could not be stored succeeds with a warning. It
+  failed.
+
+Going back to v0.1.1 works until a profile is added or renamed. After that
+v0.1.1 refuses the config (exit 1, "was written by a newer version") and
+changes nothing. Before going back, remove each profile added since and rename
+each renamed one back, with this release. A profile removed for this is added
+and signed in again there.
 
 ## License
 

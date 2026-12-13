@@ -20,3 +20,6 @@ No fixture is a capture, and none holds a value, a count or a scenario
 taken from a real account. `tests/no_personal_data.rs` checks the tracked
 files for personal-data shapes, and checks that the people the API fixtures
 name are the invented ones.
+
+`written-by-v0.1.1.json` is a config, vault and vault key that v0.1.1's own code
+wrote, with dummy values: the mock's account and a made-up vault key.

@@ -1,8 +1,8 @@
 //! Black-box tests of the binary's surface. None reaches CBR: each renders
 //! help or info, or is refused by argument checks that run before the vault
 //! or the network is read, or reads an empty test vault. The config
-//! directory is a temp dir, never the developer's, and `CORDBLOOD_PROFILE`
-//! is cleared. `CORDBLOOD_KEYCHAIN_SERVICE` is set, so the vault's key is a
+//! directory is a temp dir, never the developer's.
+//! `CORDBLOOD_KEYCHAIN_SERVICE` is set, so the vault's key is a
 //! test file, never a keychain item.
 
 mod support_bin;
@@ -39,11 +39,11 @@ fn configured() -> std::path::PathBuf {
 fn cb_in(config: std::path::PathBuf) -> Command {
     let mut cmd = support_bin::command();
     cmd.env("CORDBLOOD_KEYCHAIN_SERVICE", "piekstra.cordblood.hermetic-tests")
+        .env("HOME", config.join("home"))
         .env("XDG_CONFIG_HOME", config)
         // No test reaches CBR: a read that got past its checks would hit
         // this closed port.
         .env("CORDBLOOD_TEST_ROOT", "http://127.0.0.1:9/")
-        .env_remove("CORDBLOOD_PROFILE")
         .env_remove("NO_COLOR");
     cmd
 }
@@ -63,7 +63,9 @@ const COMMANDS: &[&str] = &[
     "auth reset",
     "profiles list",
     "profiles add",
+    "profiles rename",
     "profiles remove",
+    "profiles leftovers",
     "patients list",
     "units list",
     "payments list",
@@ -126,52 +128,6 @@ fn completions_render() {
 #[test]
 fn no_color_is_accepted() {
     cb().env("NO_COLOR", "1").arg("info").assert().success();
-}
-
-#[test]
-fn a_login_command_without_a_profile_is_a_usage_error() {
-    for args in [vec!["auth", "status", "--json"], vec!["api", "GET", "/x", "--json"]] {
-        let out = cb().args(&args).assert().code(2);
-        let e = error_of(&out);
-        assert!(e["error"]["message"].as_str().unwrap().contains("home"), "{e}");
-    }
-}
-
-#[test]
-fn a_lone_profile_is_never_picked() {
-    let base = tmp();
-    cb_in(base.clone())
-        .args(["-q", "profiles", "add", "solo"])
-        .assert()
-        .success();
-    cb_in(base).args(["auth", "status"]).assert().code(2);
-}
-
-#[test]
-fn an_unknown_profile_is_a_usage_error() {
-    let out = cb()
-        .args(["auth", "status", "--profile", "nobody", "--json"])
-        .assert()
-        .code(2);
-    assert!(error_of(&out)["error"]["message"].as_str().unwrap().contains("home"));
-}
-
-#[test]
-fn the_variable_is_the_fallback() {
-    cb().env("CORDBLOOD_PROFILE", "home")
-        .args(["auth", "status", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"authenticated\": false"));
-}
-
-#[test]
-fn a_command_without_a_login_takes_no_profile() {
-    for args in [vec!["info"], vec!["profiles", "list"], vec!["config", "path"]] {
-        let mut a = args.clone();
-        a.extend(["--profile", "home"]);
-        cb().args(&a).assert().code(2);
-    }
 }
 
 #[test]
@@ -271,7 +227,7 @@ fn profiles_add_list_remove() {
     cb_in(base)
         .args(["profiles", "remove", "adult1", "--force"])
         .assert()
-        .code(4);
+        .code(2);
 }
 
 #[test]

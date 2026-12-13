@@ -1,11 +1,13 @@
 //! Where a profile's sign-in is kept: the one seam that knows.
 //!
 //! A [`Login`] is the CBR account's email and password, and the Cognito
-//! tokens the last sign-in got. It is kept as one JSON entry per profile in
+//! tokens the last sign-in got. It is kept as one JSON entry per profile,
+//! named by the profile's storage name, which a rename leaves alone, in
 //! cordblood's vault (`pk_cli_auth::vault`, cli-common DESIGN.md §2.5): an
 //! encrypted owner-only file under `~/.config/cordblood/vault/`, all under one
 //! key, the keychain item `vault-key` in `piekstra.cordblood`. A run with
-//! nothing stored reads no keychain item at all.
+//! nothing stored reads no keychain item, except `auth login`, which
+//! reads the key when an earlier sign-in left one.
 //!
 //! [`KEYCHAIN_SERVICE_ENV`] is for the tests and the smoke run: while it is
 //! set, the vault is under `$XDG_CONFIG_HOME/cordblood/vault`, which must
@@ -14,9 +16,11 @@
 
 use std::path::PathBuf;
 
-use pk_cli_auth::vault::KeyStore;
-use pk_cli_auth::vault::{self, Vault};
-use pk_cli_config::profile::ProfileName;
+use pk_cli_auth::profile::{store_renewal, vault_leftovers};
+use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::vault::{Held, KeyState, KeyStore, Vault, KEY_UNUSABLE};
+use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::{CliError, Reason};
 use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
@@ -77,7 +81,23 @@ struct EntryIn {
     used_at: Option<String>,
 }
 
+/// What tells a sign-in from another one: the account, and when it was signed in
+/// with its password.
+#[derive(PartialEq, Eq)]
+pub struct Seen {
+    username: String,
+    signed_in_at: Option<String>,
+}
+
 impl Login {
+    /// This sign-in, to find it again in the vault ([`LoginStore::put_back`]).
+    pub fn seen(&self) -> Seen {
+        Seen {
+            username: self.username.expose().to_string(),
+            signed_in_at: self.signed_in_at.clone(),
+        }
+    }
+
     fn entry(&self) -> EntryOut<'_> {
         EntryOut {
             username: self.username.expose(),
@@ -107,6 +127,8 @@ impl Login {
 /// The sign-ins, one per profile.
 pub struct LoginStore {
     vault: Vault,
+    /// Held around every write and removal of a sign-in.
+    pub lock: RefreshLock,
 }
 
 impl LoginStore {
@@ -125,52 +147,131 @@ impl LoginStore {
                 )
             }
         };
-        Ok(LoginStore { vault })
+        let lock = match hermetic() {
+            false => RefreshLock::for_binary(BIN)?,
+            true => lock_beside(&vault),
+        };
+        Ok(LoginStore { vault, lock })
     }
 
     /// A store over `vault`: the tests' in-memory one.
     pub fn with_vault(vault: Vault) -> LoginStore {
-        LoginStore { vault }
+        let lock = lock_beside(&vault);
+        LoginStore { vault, lock }
     }
 
-    /// The sign-in stored for the profile, `None` when none is. An entry
-    /// this cordblood cannot read is an error naming the profile and the
-    /// command that removes it, never what it holds.
-    pub fn get(&self, profile: &ProfileName) -> Result<Option<Login>, CliError> {
-        let Some(raw) = self.vault.get(&entry(profile)).map_err(|e| remedied(e, profile))? else {
-            return Ok(None);
+    /// What is stored for the profile. An entry that can never be read is
+    /// [`Held::Lost`], which names the profile and the command that removes it,
+    /// never what it holds. A keychain that did not give the key is an error:
+    /// the entry is fine, and the same command works later.
+    pub fn held(&self, profile: &StoredProfile) -> Result<Held<Login>, CliError> {
+        let read = |raw: &Secret| {
+            let entry = serde_json::from_str::<EntryIn>(raw.expose()).ok();
+            Ok(entry.and_then(Login::from_entry))
         };
-        let read: EntryIn = serde_json::from_str(raw.expose()).map_err(|_| unreadable(profile))?;
-        Login::from_entry(read).map(Some).ok_or_else(|| unreadable(profile))
+        let held = self.vault.held(entry(profile), read)?;
+        Ok(held.map_lost(|e| remedied(e, profile.name())))
+    }
+
+    /// [`held`](Self::held), with a lost entry as an error.
+    pub fn get(&self, profile: &StoredProfile) -> Result<Option<Login>, CliError> {
+        self.held(profile)?.into_result()
     }
 
     /// The sign-in, for a command that reads the account: none stored is
     /// exit 3, with the command that stores one.
-    pub fn load(&self, profile: &ProfileName) -> Result<Login, CliError> {
+    pub fn load(&self, profile: &StoredProfile) -> Result<Login, CliError> {
+        let name = profile.name();
         self.get(profile)?.ok_or_else(|| {
-            CliError::Auth(format!("no sign-in is stored for profile `{profile}`"))
+            CliError::Auth(format!("no sign-in is stored for profile `{name}`"))
                 .because(Reason::NoCredential)
-                .with_remedy(format!(
-                    "{BIN} auth login --profile {profile} --username <EMAIL> --stdin"
-                ))
+                .with_remedy(format!("{BIN} auth login --profile {name} --username <EMAIL> --stdin"))
         })
     }
 
-    pub fn put(&self, profile: &ProfileName, login: &Login) -> Result<(), CliError> {
-        self.vault
-            .put_json(&entry(profile), &login.entry())
-            .map_err(|e| remedied(e, profile))
+    pub fn put(&self, profile: &StoredProfile, login: &Login) -> Result<(), CliError> {
+        self.vault.put_json(entry(profile), &login.entry()).map_err(lost_key)
     }
 
-    /// Whether there was a sign-in to remove. Reads no keychain item.
-    pub fn delete(&self, profile: &ProfileName) -> Result<bool, CliError> {
-        self.vault.delete(&entry(profile))
+    /// Whether a sign-in could be stored, asked before one starts: the lock is
+    /// free and the keychain gives the vault's key.
+    pub fn before_signin(&self) -> Result<(), CliError> {
+        self.vault.before_signin().map_err(lost_key)?;
+        self.lock.before_signin()
     }
 
-    /// Remove every sign-in and the vault's key (`auth reset`). How many
-    /// entries were removed.
+    /// Store what a command made of the sign-in it read before (`seen`), under
+    /// the lock. Only while the stored one is that sign-in still and the
+    /// profile is configured (`load` reads the profiles as they are now): a
+    /// newer sign-in, which can be another account's, is never written over.
+    /// Whether it wrote.
+    pub fn put_back(
+        &self,
+        load: impl FnOnce() -> Result<Profiles, CliError>,
+        profile: &StoredProfile,
+        seen: &Seen,
+        login: &Login,
+    ) -> Result<bool, CliError> {
+        self.lock.hold(|| match self.get(profile)? {
+            Some(stored) if stored.seen() == *seen => {
+                store_renewal(load, profile, |_| self.put(profile, login))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        })
+    }
+
+    /// Delete the profile's sign-in, which is all cordblood keeps for it in
+    /// the vault. Whether there was one. By name, so it needs no key:
+    /// `profiles remove` and `auth logout` work with the key lost and raise no
+    /// keychain dialog.
+    pub fn delete(&self, profile: &StoredProfile) -> Result<bool, CliError> {
+        self.vault.delete(entry(profile))
+    }
+
+    /// Exit 5 when the keychain is out of reach, where [`delete`](Self::delete)
+    /// would refuse. It reads no key.
+    pub fn reachable(&self) -> Result<(), CliError> {
+        self.vault.reachable()
+    }
+
+    /// The vault's part of `profiles leftovers`. cordblood's entries are the
+    /// bare storage names, which the library, looking for `<storage name>/…`,
+    /// does not count.
+    pub fn leftovers(&self, args: &LeftoversArgs, found: &mut Leftovers) -> Result<(), CliError> {
+        vault_leftovers(&self.vault, args, &[], found).map_err(lost_key)?;
+        for name in self.vault.names().map_err(lost_key)? {
+            if let Ok(storage) = StorageName::parse(&name) {
+                found.entry(storage);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read the vault's key, which the removal of a leftover needs: lost or
+    /// not given, nothing of it goes.
+    pub fn read_key(&self) -> Result<(), CliError> {
+        match self.vault.read_key()? {
+            KeyState::Lost(e) => Err(lost_key(e)),
+            KeyState::NoEntries | KeyState::Read => Ok(()),
+        }
+    }
+
+    /// Delete the entry counted in `left`, which no profile has.
+    pub fn remove_leftover(&self, left: &Leftover) -> Result<(), CliError> {
+        self.lock.forget(|| match left.entries {
+            0 => Ok(false),
+            _ => self.vault.delete(left.storage_name.as_str()),
+        })?;
+        Ok(())
+    }
+
+    /// Remove every sign-in and the vault's key, for every `--config`
+    /// (`auth reset`), and say how many entries went. Through the lock, as
+    /// every removal is, so a command that is finishing cannot put its sign-in
+    /// back.
     pub fn clear(&self) -> Result<usize, CliError> {
-        self.vault.clear()
+        self.lock.forget(|| self.vault.clear())
     }
 }
 
@@ -210,30 +311,28 @@ impl KeyStore for TestFileKeys {
     }
 }
 
-/// The vault entry of a profile's sign-in.
-fn entry(profile: &ProfileName) -> String {
-    profile.as_str().to_string()
+/// The vault entry of a profile's sign-in: its storage name alone, as every
+/// release has written it.
+fn entry(profile: &StoredProfile) -> &str {
+    profile.storage().as_str()
 }
 
-/// The vault's errors with cordblood's own commands as their remedies.
+/// A lost entry's error with cordblood's own command as its remedy.
 fn remedied(e: CliError, profile: &ProfileName) -> CliError {
-    match e.remedy() {
-        Some(vault::REMEDY_DELETE_ENTRY) => e
-            .with_remedy(format!("{BIN} auth logout --profile {profile}, then sign in again"))
-            .because(Reason::CredentialUnreadable),
-        Some(vault::REMEDY_CLEAR) => e.with_remedy(format!(
-            "{BIN} auth reset removes every stored sign-in and the key; then sign in again"
-        )),
-        _ => e,
+    match e.reason() {
+        Some(KEY_UNUSABLE) => lost_key(e),
+        _ => e.with_remedy(format!("{BIN} auth logout --profile {profile}, then sign in again")),
     }
 }
 
-fn unreadable(profile: &ProfileName) -> CliError {
-    CliError::Keychain(format!(
-        "the sign-in stored for profile `{profile}` is not the shape this cordblood writes"
-    ))
-    .because(Reason::CredentialUnreadable)
-    .with_remedy(format!("{BIN} auth logout --profile {profile}, then sign in again"))
+/// The error of a lost key, naming cordblood's own way out.
+fn lost_key(e: CliError) -> CliError {
+    match e.reason() {
+        Some(KEY_UNUSABLE) => e.with_remedy(format!(
+            "{BIN} auth reset removes every sign-in and the key, for every --config; then sign in again"
+        )),
+        _ => e,
+    }
 }
 
 /// Whether [`KEYCHAIN_SERVICE_ENV`] points the store elsewhere: a test or
@@ -265,6 +364,11 @@ fn service_override(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// A test's lock, beside its vault.
+fn lock_beside(vault: &Vault) -> RefreshLock {
+    RefreshLock::at(vault.dir().join("../token-refresh.lock"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,11 +378,17 @@ mod tests {
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("cordblood-session-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        dir
+        dir.join("vault")
     }
 
-    fn home() -> ProfileName {
-        ProfileName::parse("home").unwrap()
+    /// A profile a release from before storage names added.
+    fn stored(name: &str) -> StoredProfile {
+        let p: Profiles = serde_json::from_str(&format!(r#"{{"{name}":{{}}}}"#)).unwrap();
+        p.stored(&ProfileName::parse(name).unwrap()).unwrap()
+    }
+
+    fn home() -> StoredProfile {
+        stored("home")
     }
 
     fn dummy() -> Login {
@@ -307,7 +417,7 @@ mod tests {
         let dir = temp_dir("entries");
         let keys = Arc::new(MemoryKeys::new());
         let store = LoginStore::with_vault(Vault::new(keys.clone(), &dir));
-        let work = ProfileName::parse("work").unwrap();
+        let work = stored("work");
         assert!(store.get(&home()).unwrap().is_none());
         assert_eq!(keys.reads(), 0, "nothing stored, nothing read");
 
@@ -329,7 +439,7 @@ mod tests {
         assert!(store.delete(&home()).unwrap());
         assert!(!store.delete(&home()).unwrap());
         assert!(store.load(&home()).err().unwrap().is_auth());
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -342,6 +452,94 @@ mod tests {
         assert_eq!(e.reason(), Some(Reason::CredentialUnreadable));
         assert!(!e.to_string().contains("dummy"), "{e}");
         assert!(e.remedy().unwrap().contains("auth logout --profile home"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// A rename moves no sign-in, and a profile added again under a name does
+    /// not find the one of the earlier profile.
+    #[test]
+    fn a_sign_in_follows_its_profile_through_a_rename() {
+        let dir = temp_dir("rename");
+        let store = LoginStore::with_vault(Vault::new(MemoryKeys::new(), &dir));
+        let name = |n: &str| ProfileName::parse(n).unwrap();
+        let mut profiles: Profiles = serde_json::from_str(r#"{"home":{}}"#).unwrap();
+        store.put(&home(), &dummy()).unwrap();
+        profiles.rename(&name("home"), &name("work")).unwrap();
+        let renamed = profiles.stored(&name("work")).unwrap();
+        assert!(store.get(&renamed).unwrap().is_some());
+
+        assert!(profiles.add(name("home")));
+        let again = profiles.stored(&name("home")).unwrap();
+        assert!(store.get(&again).unwrap().is_none());
+        store.put(&again, &dummy()).unwrap();
+        assert!(store.delete(&again).unwrap());
+        assert!(store.get(&renamed).unwrap().is_some());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// What a command made of a sign-in goes back only over that one: not over
+    /// a newer one of the same account, nor another account's, and not for a
+    /// profile that was removed.
+    #[test]
+    fn a_write_back_is_only_for_the_sign_in_that_was_read() {
+        let dir = temp_dir("back");
+        let store = LoginStore::with_vault(Vault::new(MemoryKeys::new(), &dir));
+        let profiles: Profiles = serde_json::from_str(r#"{"home":{}}"#).unwrap();
+        let used = |login: Login, at: &str| Login {
+            used_at: Some(at.into()),
+            ..login
+        };
+        let back = |load: &Profiles, at: &str| {
+            let login = used(dummy(), at);
+            store.put_back(|| Ok(load.clone()), &home(), &dummy().seen(), &login)
+        };
+        let at = || store.get(&home()).unwrap().and_then(|l| l.used_at);
+
+        store.put(&home(), &dummy()).unwrap();
+        assert!(back(&profiles, "1").unwrap());
+        assert_eq!(at().as_deref(), Some("1"));
+        assert!(back(&Profiles::new(), "2").is_err());
+        assert_eq!(at().as_deref(), Some("1"));
+
+        let newer = Login {
+            signed_in_at: Some("2026-01-03T00:00:00Z".into()),
+            ..dummy()
+        };
+        let other = Login {
+            username: Secret::new("someone-else"),
+            ..dummy()
+        };
+        for login in [newer, other] {
+            store.put(&home(), &used(login, "theirs")).unwrap();
+            assert!(!back(&profiles, "3").unwrap());
+            assert_eq!(at().as_deref(), Some("theirs"));
+        }
+        store.lock.forget(|| store.delete(&home())).unwrap();
+        assert!(!back(&profiles, "4").unwrap());
+        assert!(at().is_none());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// `profiles leftovers` lists and deletes sign-ins no profile has, and
+    /// leaves a configured profile's.
+    #[test]
+    fn leftovers_are_sign_ins_no_profile_has() {
+        let dir = temp_dir("leftovers");
+        let store = LoginStore::with_vault(Vault::new(MemoryKeys::new(), &dir));
+        let config: Profiles = serde_json::from_str(r#"{"home":{}}"#).unwrap();
+        for name in ["home", "work"] {
+            store.put(&stored(name), &dummy()).unwrap();
+        }
+        let list = || {
+            let mut found = Leftovers::new(BIN, &config).unwrap();
+            store.leftovers(&LeftoversArgs::default(), &mut found).unwrap();
+            found.list().leftovers
+        };
+        assert_eq!(list().len(), 1);
+        assert_eq!((list()[0].storage_name.as_str(), list()[0].entries), ("work", 1));
+        store.remove_leftover(&list()[0]).unwrap();
+        assert!(list().is_empty());
+        assert!(store.get(&home()).unwrap().is_some());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }
