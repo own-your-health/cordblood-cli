@@ -102,7 +102,8 @@ pub enum AuthCmd {
     /// stopped the commands from doing so (auth-retry/v1): no answer came twice,
     /// or the password is right again. `auth status` says why they stopped. Asks
     /// first; without a terminal it needs --force (exit 6). For another password
-    /// use `auth login --overwrite`.
+    /// use `auth login --overwrite`. Certificates have a sign-in of their own:
+    /// with both stopped this tries CBR's first, and run again, the certificates'.
     Retry {
         /// Do not ask.
         #[arg(long)]

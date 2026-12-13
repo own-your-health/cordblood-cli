@@ -62,6 +62,10 @@ fn refused(a: &Answer, step: &str) -> CliError {
         "PasswordResetRequiredException" | "UserNotConfirmedException" => {
             CliError::Auth(format!("CBR's sign-in needs the account holder at clients.cordblood.com first ({kind})"))
                 .because(Reason::CredentialRefused)
+                .with_remedy(
+                    "sign in once at clients.cordblood.com and finish what it asks, then `cordblood auth login \
+                     --profile <NAME> --username <EMAIL> --overwrite`",
+                )
         }
         "TooManyRequestsException" | "LimitExceededException" => {
             CliError::Upstream(format!("CBR's sign-in is rate-limiting ({kind}); try again later"))
@@ -248,6 +252,58 @@ mod tests {
         assert_eq!(e.exit_code(), 5);
         let e = refused(&answer(500, "nope"), "s");
         assert_eq!(e.exit_code(), 5);
+    }
+
+    /// Every answer docs/api.md lists, and what it says of the password.
+    #[test]
+    fn what_an_answer_says_of_the_password() {
+        let unknown = Some(Why::OutcomeUnknown);
+        for (status, kind, message, sent, why) in [
+            (
+                400,
+                "NotAuthorizedException",
+                "Incorrect username or password.",
+                true,
+                Some(Why::Refused),
+            ),
+            (
+                400,
+                "NotAuthorizedException",
+                "Password attempts exceeded",
+                true,
+                Some(Why::Locked),
+            ),
+            (
+                400,
+                "NotAuthorizedException",
+                "User is disabled.",
+                true,
+                Some(Why::NeedsPerson),
+            ),
+            (
+                400,
+                "UserNotFoundException",
+                "User does not exist.",
+                false,
+                Some(Why::Refused),
+            ),
+            (400, "PasswordResetRequiredException", "", true, Some(Why::NeedsPerson)),
+            (400, "UserNotConfirmedException", "", true, Some(Why::NeedsPerson)),
+            // Rate limits come with a 400.
+            (400, "TooManyRequestsException", "", true, None),
+            (400, "LimitExceededException", "", true, None),
+            (429, "", "", true, None),
+            (503, "", "", true, None),
+            (500, "InternalErrorException", "", true, None),
+            (400, "SomethingNewException", "", true, unknown),
+            (403, "", "", true, unknown),
+            // The password was not sent yet.
+            (400, "SomethingNewException", "", false, None),
+        ] {
+            let body = json!({ "__type": format!("com.example#{kind}"), "message": message }).to_string();
+            assert_eq!(says(&answer(status, &body), sent), why, "{status} {kind} {message}");
+        }
+        assert_eq!(says(&answer(400, "not json"), true), unknown);
     }
 
     #[test]

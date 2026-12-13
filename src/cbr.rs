@@ -7,6 +7,7 @@
 //! naming the endpoint and the field, never a value.
 
 use pk_cli_core::CliError;
+use pk_cli_secrets::Secret;
 use serde_json::Value;
 
 use crate::auth::{Reader, WWW2_KEY};
@@ -255,8 +256,17 @@ pub fn billing_link(reader: &mut Reader, enrollment: &Enrollment) -> Result<pk_c
 
 /// A child's storage certificate ("Certificate of Deposit") as the portal's
 /// link opens it: a PDF from `www2`.
-pub fn certificate(reader: &mut Reader, child: &Child) -> Result<Vec<u8>, CliError> {
-    let token = reader.user_token()?;
+///
+/// The inner error is the certificate's alone, which a run of many documents
+/// skips. The outer one ends the run ([`Reader::user_token`]).
+pub fn certificate(reader: &mut Reader, child: &Child) -> Result<Result<Vec<u8>, CliError>, CliError> {
+    Ok(match reader.user_token()? {
+        Ok(token) => certificate_with(reader, child, &token),
+        Err(e) => Err(e),
+    })
+}
+
+fn certificate_with(reader: &Reader, child: &Child, token: &Secret) -> Result<Vec<u8>, CliError> {
     // The portal's link names the child as "<first> <last>".
     let name = format!(
         "{} {}",

@@ -286,31 +286,61 @@ pub fn retry(
     let own = reader.login.guard.record().cloned();
     let www2 = reader.login.www2_guard.record().cloned();
     let (Some(block), certificates) = (own.clone().or(www2), own.is_none()) else {
-        return Err(CliError::Usage(format!(
-            "nothing stops the password stored for profile `{}`: every command sends it when it has to",
-            profile.name()
-        )));
+        // No record holds the password back, so the next command signs in with
+        // it when it has to: what `auth status` calls signed in.
+        if common.json {
+            output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "certificates_blocked": false }));
+        } else if !common.quiet {
+            eprintln!(
+                "nothing to retry: no failed try holds back the password stored for profile `{}`",
+                profile.name()
+            );
+        }
+        return Ok(());
     };
-    let question = format!(
-        "The password was sent{} on {} and CBR {}. Send it once more? A failed sign-in counts toward the \
-         account's lock",
-        if certificates {
-            " to www2.cordblood.com for a certificate"
-        } else {
-            ""
-        },
-        block.at,
-        block.why.said()
-    );
+    let question = match certificates {
+        false => format!(
+            "The password was sent on {} and CBR {}. Send it once more? A failed sign-in counts toward the \
+             account's lock",
+            block.at,
+            block.why.said()
+        ),
+        true => format!(
+            "The password was sent to www2.cordblood.com for a certificate on {}, and it {}. Send it there once \
+             more? A failed sign-in can count toward the account's lock",
+            block.at,
+            block.why.said()
+        ),
+    };
     confirm::confirm(force, &question)?;
     match certificates {
         false => reader.renew(Sender::Person(&block))?,
         true => drop(reader.new_user_token(Sender::Person(&block))?),
     }
+    let still = reader.login.www2_guard.blocked(crate::time::now()).is_some();
     if common.json {
-        output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true }));
+        // `auth-retry/v1`, and two fields of cordblood's own.
+        output::json(&json!({
+            "schema": "auth-retry/v1",
+            "signed_in": true,
+            "sign_in": if certificates { "certificates" } else { "cbr" },
+            "certificates_blocked": still,
+        }));
     } else if !common.quiet {
-        eprintln!("signed in; commands sign in by themselves again");
+        eprintln!(
+            "{}",
+            match certificates {
+                false => "signed in; commands sign in by themselves again",
+                true => "www2.cordblood.com took the password; certificates are read again",
+            }
+        );
+    }
+    if still && !common.quiet {
+        eprintln!(
+            "certificates are still skipped: `{BIN} auth retry --profile {}` sends the password to \
+             www2.cordblood.com once more",
+            profile.name()
+        );
     }
     Ok(())
 }
@@ -424,6 +454,8 @@ pub struct Reader {
     user_token: Option<Secret>,
     /// The `www2` sign-ins of this run, one per certificate until one fails.
     user_tokens: RunRenewal,
+    /// Whether the failed one of those is about `www2` alone.
+    www2_failed: bool,
     /// For `transaction_id`: distinct within a run.
     sequence: u32,
 }
@@ -482,6 +514,7 @@ impl Reader {
             renewal: RunRenewal::default(),
             user_token: None,
             user_tokens: RunRenewal::default(),
+            www2_failed: false,
             sequence: 0,
         })
     }
@@ -657,14 +690,21 @@ impl Reader {
     /// The `www2` user token: a sign-in with the email and password at
     /// `User/AuthenticateOnly`, once per run, as the portal makes after its
     /// own sign-in.
-    pub fn user_token(&mut self) -> Result<Secret, CliError> {
+    ///
+    /// The inner error is the certificate's: the password is held back, or `www2`
+    /// did not take it. The outer one ends the run, as a sign-in that is gone or is
+    /// another account's by now.
+    pub fn user_token(&mut self) -> Result<Result<Secret, CliError>, CliError> {
         if let Some(t) = &self.user_token {
-            return Ok(copy(t));
+            return Ok(Ok(copy(t)));
         }
         let renewal = std::mem::take(&mut self.user_tokens);
         let done = renewal.renew(|| self.new_user_token(Sender::Run));
         self.user_tokens = renewal;
-        done
+        match done {
+            Err(e) if !self.www2_failed => Err(e),
+            done => Ok(done),
+        }
     }
 
     /// The password is the stored one, so the lock is the same, and CBR's record
@@ -672,23 +712,30 @@ impl Reader {
     fn new_user_token(&mut self, sender: Sender<'_>) -> Result<Secret, CliError> {
         let url = format!("{}/User/AuthenticateOnly", self.endpoints.www2);
         let (http, profile) = (&self.http, self.profile.name());
-        let token = Cell::new(None);
-        let (login, unstored) = self.store.renew(
+        let (token, www2) = (Cell::new(None), Cell::new(false));
+        let renewed = self.store.renew(
             || configured(&self.config),
             &self.profile,
             &self.login.username,
             |_| true,
             |stored, save| {
                 http.within(RENEWAL_LIMIT, || {
-                    if let Some(b) = stored.guard.blocked(crate::time::now()) {
+                    let now = crate::time::now();
+                    www2.set(stored.guard.blocked(now).or(stored.www2_guard.blocked(now)).is_some());
+                    if let Some(b) = stored.guard.blocked(now) {
                         return Err(blocked(profile, b));
                     }
-                    let send = |l: &Login| user_token_of(http, &url, l);
+                    let send = |l: &Login| {
+                        www2.set(true);
+                        user_token_of(http, &url, l)
+                    };
                     token.set(Some(send_stored(stored, profile, Site::Www2, sender, save, send)?));
                     Ok(())
                 })
             },
-        )?;
+        );
+        self.www2_failed = www2.get();
+        let (login, unstored) = renewed?;
         self.take(sender, login, unstored)?;
         let t: Secret = token.into_inner().expect("set by the sign-in");
         self.user_token = Some(copy(&t));
@@ -757,7 +804,9 @@ fn send_stored<T>(
         // Nothing was sent: the error says itself what to do.
         _ if !sent.get() => e,
         // The first run it happened to says what to do too.
-        Some(b) if b.why == Why::Refused || e.remedy().is_none() => e.with_remedy(way_on(profile, b)),
+        Some(b) if matches!(b.why, Why::Refused | Why::NeedsPerson) || e.remedy().is_none() => {
+            e.with_remedy(way_on(profile, b))
+        }
         // A block at the edge is not lifted by another password.
         None if e.is_auth() && e.remedy().is_none() && e.reason() != Some(Reason::Forbidden) => {
             e.with_remedy(sign_in_again(profile))
@@ -799,9 +848,10 @@ fn user_token_of(http: &Client, url: &str, login: &Login) -> Result<Secret, Unsi
             let v = a.json("www2.cordblood.com").map_err(unknown)?;
             let token = v["token"].as_str().filter(|t| !t.is_empty());
             token.map(|t| Secret::new(t.to_string())).ok_or_else(|| {
-                unknown(CliError::Auth(
-                    "www2.cordblood.com's sign-in answered no user token".into(),
-                ))
+                unknown(
+                    CliError::Auth("www2.cordblood.com's sign-in answered no user token".into())
+                        .because(Reason::CredentialRefused),
+                )
             })
         }
     }

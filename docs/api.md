@@ -81,7 +81,8 @@ After its Cognito sign-in, the portal also signs in to `www2`:
 `POST /api/User/AuthenticateOnly` with header `cwpapikey: <the portal's
 public web key>` and body `{"email", "password"}`. The answer's `token` is
 the user token, which the certificate link takes as `tk`. cordblood makes
-this call only when it reads a certificate, at most once per run. The password is
+this call only when it reads a certificate, at most once per run, and in `auth
+retry` when only this call's record stops the password. The password is
 the same stored one, so CBR's record stops this call too. What comes of it is on a
 record of its own, since it may be this host or the key that fails: a 401 (which
 does not say whether the password or the key is wrong), any other status, an

@@ -15,7 +15,9 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   are followed by hand, on the billing host alone.
 - The password is sent as an SRP proof, never in the clear, except to
   `www2.cordblood.com`'s `User/AuthenticateOnly`. The portal sends it there
-  too, over HTTPS, and cordblood does so only when it reads a certificate.
+  too, over HTTPS. cordblood does so only when it reads a certificate, or when
+  `auth retry` sends the password there again after a certificate's sign-in did
+  not work.
 - It sends the requests CBR's own portal sends. `cordblood api` is held to
   GET, under the client API's root, and checked before anything is sent.
 - It stores one vault entry per profile, named by its storage name: the email, the password, the

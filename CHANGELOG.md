@@ -5,7 +5,8 @@
 - **Breaking: `error.reason` for a sign-in that CBR refuses says which of three
   it is.** `credential_refused` was all of them. Now it is `password_refused`,
   `account_locked` (too many tries) or `password_needs_person` (a code or a
-  reset), from `auth login` too. The exit code stays 3.
+  reset), from `auth login` too. The exit code stays 3. A 403 at the edge of
+  `www2.cordblood.com` has `forbidden`.
 - **Breaking: a certificate that cannot be read ends neither `documents download
   --all` nor a child's `records export`.** It is in `skipped` with the reason and
   what to do, and the exit code is 0. A refused certificate was exit 3 with
@@ -20,7 +21,8 @@
   has a record of its own, which stops the certificates only. CBR's own record
   stops both.
 - `auth retry`: asks, then sends the stored password once more (`auth-retry/v1`;
-  `--force` without a terminal). `auth login --overwrite` clears both records,
+  `--force` without a terminal). It says which of the two sign-ins it tried
+  (`sign_in`) and whether certificates are still skipped (`certificates_blocked`). `auth login --overwrite` clears both records,
   with the same password as well.
 - `auth status` has `password_block` and `certificate_block` (`reason`, `at`, and
   `again_at` where a command may try once more) while there is a record.

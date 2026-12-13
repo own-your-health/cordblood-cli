@@ -97,7 +97,7 @@ A bill and the units it pays storage for share the enrollment number
 
 | Command | |
 |---|---|
-| `auth login\|status\|retry\|logout\|reset` | the sign-in, kept in an encrypted vault whose key is in the keychain. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more), and in `certificate_block` the same for certificates, which have a sign-in of their own. `authenticated` is false once neither the token, the refresh token nor the password can be used. `retry` asks, then sends it once more (`auth-retry/v1`) |
+| `auth login\|status\|retry\|logout\|reset` | the sign-in, kept in an encrypted vault whose key is in the keychain. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more), and in `certificate_block` the same for certificates, which have a sign-in of their own. `authenticated` is false once neither the token, the refresh token nor the password can be used. `retry` asks, then sends it once more, to CBR or, when only certificates are stopped, to `www2.cordblood.com`; `sign_in` and `certificates_blocked` say which one and what is left (`auth-retry/v1`) |
 | `profiles list\|add\|rename\|remove\|leftovers` | one profile per CBR account (profile-list/v1, profile-change/v1, profile-leftovers/v1, profile-leftover-removed/v1) |
 | `patients list` | the account holder and each child (patient-list/v1) |
 | `units list` | the stored units (unit-list/v1) |
@@ -110,7 +110,7 @@ A bill and the units it pays storage for share the enrollment number
 | Exit code | When |
 | --- | --- |
 | 0 | ok |
-| 1 | other errors. From the keychain: the vault's key is lost (`cordblood auth reset`), what is stored does not read (`cordblood auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`cordblood auth reset`), what is stored does not read (`cordblood auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
 | 2 | usage |
 | 3 | no sign-in is stored, or CBR refused it. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
 | 4 | not found |
@@ -170,6 +170,11 @@ sign-ins and settings. Scripts change where they relied on one of these:
 - `error.reason` for a sign-in that CBR refuses is `password_refused`,
   `account_locked` or `password_needs_person`, from `auth login` too (it was
   `credential_refused`). No later command sends that password.
+- `auth status --json`: `authenticated` and `renews_itself` are false once the
+  refresh token was refused and the stored password is held back. They were true
+  whenever a sign-in was stored.
+- A certificate that `www2.cordblood.com` blocks at its edge (a 403 to the
+  sign-in) has `error.reason` `forbidden` (it was `credential_refused`).
 - `documents download --all` and a child's `records export` skip a certificate
   that is refused, and are exit 0 (they were exit 3). `skipped` says why, and
   stderr too.

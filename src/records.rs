@@ -512,9 +512,10 @@ pub trait Billing {
     fn invoice_pdf(&mut self, e: &Enrollment, invoice: &Entry) -> Result<(String, Vec<u8>), CliError>;
 }
 
-/// What a child's stream reads: the certificate.
+/// What a child's stream reads: the certificate. The inner error is the
+/// certificate's alone, the outer one the run's.
 pub trait Certificates {
-    fn certificate(&mut self, c: &Child) -> Result<Vec<u8>, CliError>;
+    fn certificate(&mut self, c: &Child) -> Result<Result<Vec<u8>, CliError>, CliError>;
 }
 
 fn write(w: &mut RecordsWriter<impl Write>, v: &Value) -> Result<(), CliError> {
@@ -546,7 +547,7 @@ pub fn export_child<W: Write>(
         for u in &c.units {
             write(&mut w, &specimen(c, u, &pulled_at))?;
         }
-        match certs.certificate(c) {
+        match certs.certificate(c)? {
             Ok(pdf) => {
                 write(&mut w, &certificate_reference(c, pdf.len(), &pulled_at))?;
                 write(&mut w, &binary(&certificate_id(c), "application/pdf", &pdf, &pulled_at))?;

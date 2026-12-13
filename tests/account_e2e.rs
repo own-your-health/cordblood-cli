@@ -8,7 +8,7 @@ mod support_bin;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::{Fault, Mock, EMAIL, PASSWORD};
+use support::{Fault, Mock, EMAIL, OTHER_EMAIL, PASSWORD};
 
 fn tmp() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -595,7 +595,11 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (refreshes, 4));
         let (after, _, status) = read_then_status(&w);
         assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
-        retry(&["--force"]).code(2);
+        // Nothing is left to retry, and nothing is sent.
+        let again = retry(&["--force", "--json"]).success();
+        let again: Value = serde_json::from_slice(&again.get_output().stdout).unwrap();
+        assert_eq!(again["signed_in"], true, "{again}");
+        assert_eq!(w.mock.sign_ins(), 4);
     }
 
     let w = World::signed_in();
@@ -622,6 +626,28 @@ fn a_login_says_why_it_failed() {
         let out = w.cmd().args(args).arg("--json").write_stdin(PASSWORD).assert().code(3);
         let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
         assert_eq!(v["error"]["reason"], reason, "{v}");
+        assert!(v["error"]["remedy"].is_string(), "{v}");
+    }
+}
+
+/// The run that a code or a refusal stops says what to do, as the commands it
+/// stops do.
+#[test]
+fn what_to_do_is_named_at_once() {
+    for f in [Fault::Wrong, Fault::Code] {
+        let w = World::signed_in();
+        w.mock.revoke_refresh();
+        w.mock.state.lock().unwrap().fault = Some(f);
+        let remedy = || {
+            let args = ["patients", "list", "--json", "--profile", "home"];
+            let out = w.cmd().args(args).assert().code(3);
+            let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            v["error"]["remedy"].as_str().unwrap().to_string()
+        };
+        let first = remedy();
+        assert!(first.contains("cordblood auth login --overwrite"), "{first}");
+        assert_eq!(remedy(), first);
+        assert_eq!(w.mock.sign_ins(), 2);
     }
 }
 
@@ -730,6 +756,31 @@ fn a_password_cbr_refused_is_not_sent_to_www2() {
     assert_eq!(status["renews_itself"], false, "{status}");
 
     w.mock.state.lock().unwrap().fault = None;
+    // `auth retry` tries CBR's first, and says that the certificates wait.
+    let retry = || {
+        let args = ["auth", "retry", "--force", "--json", "--profile", "home"];
+        let out = w.cmd().args(args).assert().success();
+        let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(v["schema"], "auth-retry/v1");
+        let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        let tried = v["sign_in"].as_str().unwrap().to_string();
+        assert_eq!(
+            said.contains("certificates are still skipped"),
+            tried == "cbr",
+            "{said}"
+        );
+        (tried, v["certificates_blocked"].clone())
+    };
+    assert_eq!(retry(), ("cbr".into(), true.into()));
+    w.mock.state.lock().unwrap().www2_status = None;
+    assert_eq!(retry(), ("certificates".into(), false.into()));
+
+    w.mock.state.lock().unwrap().www2_status = Some(401);
+    assert_eq!(download_all(&w).0, Some(0));
+    w.mock.revoke_refresh();
+    w.mock.state.lock().unwrap().fault = Some(Fault::Wrong);
+    assert_eq!(read_then_status(&w).0, Some(3));
+    w.mock.state.lock().unwrap().fault = None;
     let login = ["-q", "auth", "login", "--overwrite", "--profile", "home", "--username"];
     let mut c = w.cmd();
     c.args(login).args([EMAIL, "--stdin"]).write_stdin(PASSWORD);
@@ -739,6 +790,55 @@ fn a_password_cbr_refused_is_not_sent_to_www2() {
         (&status["password_block"], &status["certificate_block"]),
         (&Value::Null, &Value::Null)
     );
+}
+
+/// The profile is signed in as another account, or signed out, before the
+/// certificate's sign-in: that is the run's, not the certificate's, so the run
+/// stops with nothing sent.
+#[test]
+fn a_run_that_lost_its_sign_in_does_not_skip_certificates() {
+    let w = World::signed_in();
+    let child = w.patients()[1]["id"].as_str().unwrap().to_string();
+    let export = ["records", "export", "--ndjson", "--patient", &child];
+    // Each with the last request before the certificate's sign-in.
+    for (args, last) in [
+        (&export[..], "/api/asset"),
+        (&["documents", "download", "--all"], "/billing/rest/2.0/query"),
+    ] {
+        for (other_account, reason) in [(true, "account_mismatch"), (false, "no_credential")] {
+            let w = World::signed_in();
+            let mut other = w.cmd();
+            if other_account {
+                let login = ["auth", "login", "--overwrite", "--profile", "home", "--username"];
+                other.args(login).args([OTHER_EMAIL, "--stdin"]).write_stdin(PASSWORD);
+            } else {
+                other.args(["auth", "logout", "--profile", "home"]);
+            }
+            let (tell, code) = std::sync::mpsc::channel();
+            let state = w.mock.state.clone();
+            w.mock.on_request(last, move || {
+                let token = state.lock().unwrap().id_token.clone();
+                tell.send(other.output().unwrap().status.code()).unwrap();
+                // This run's own token still reads.
+                state.lock().unwrap().id_token = token;
+            });
+            let mut c = w.cmd();
+            c.args(args).args(["--profile", "home"]).current_dir(tmp());
+            if args != export {
+                c.arg("--json");
+            }
+            let out = c.assert().code(3);
+            assert_eq!(code.recv().unwrap(), Some(0));
+            let said = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+            if args == export {
+                let trailer: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+                assert_eq!(trailer["complete"], false, "{trailer}");
+            } else {
+                assert!(said.contains(reason), "{said}");
+            }
+            assert_eq!(www2_sign_ins(&w), 0);
+        }
+    }
 }
 
 /// What `www2` answers: a rate limit, a server error and the block at its edge

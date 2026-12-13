@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 
 pub const EMAIL: &str = "alex@example.com";
 pub const PASSWORD: &str = "synthetic pass 1";
+/// Another account, with the same password.
+pub const OTHER_EMAIL: &str = "sam@example.com";
 const USER_ID: &str = "00000000-0000-4000-8000-000000000001";
 const SALT: &str = "0a1b2c3d4e5f";
 const SESSION: &str = "example-billing-session";
@@ -348,7 +350,7 @@ fn cognito(req: &Req, state: &Arc<Mutex<State>>) -> Resp {
     let mut s = state.lock().unwrap();
     match (target.as_str(), v["AuthFlow"].as_str(), v["ChallengeName"].as_str()) {
         ("AWSCognitoIdentityProviderService.InitiateAuth", Some("USER_SRP_AUTH"), _) => {
-            if v["AuthParameters"]["USERNAME"] != EMAIL {
+            if v["AuthParameters"]["USERNAME"] != EMAIL && v["AuthParameters"]["USERNAME"] != OTHER_EMAIL {
                 s.sign_ins += 1;
                 return refused();
             }
