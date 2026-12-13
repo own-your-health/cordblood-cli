@@ -51,6 +51,9 @@ pub struct Login {
     pub used_at: Option<String>,
     /// Whether a run may still send the password by itself.
     pub guard: PasswordGuard,
+    /// The same for the certificate's sign-in at `www2.cordblood.com`, which sends
+    /// the same password. What it does not take says nothing for CBR's sign-in.
+    pub www2_guard: PasswordGuard,
 }
 
 #[derive(Serialize)]
@@ -69,6 +72,8 @@ struct EntryOut<'a> {
     used_at: Option<&'a str>,
     #[serde(flatten)]
     guard: &'a PasswordGuard,
+    #[serde(skip_serializing_if = "nothing_on")]
+    www2: &'a PasswordGuard,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +92,13 @@ struct EntryIn {
     used_at: Option<String>,
     #[serde(flatten)]
     guard: PasswordGuard,
+    #[serde(default)]
+    www2: PasswordGuard,
+}
+
+/// For `serde`: an entry without a `www2` record has no field for one.
+fn nothing_on(guard: &&PasswordGuard) -> bool {
+    guard.record().is_none()
 }
 
 /// What tells a sign-in from another one: the account, and when it was signed in
@@ -116,6 +128,7 @@ impl Login {
             signed_in_at: self.signed_in_at.as_deref(),
             used_at: self.used_at.as_deref(),
             guard: &self.guard,
+            www2: &self.www2_guard,
         }
     }
 
@@ -130,6 +143,7 @@ impl Login {
             signed_in_at: read.signed_in_at,
             used_at: read.used_at,
             guard: read.guard,
+            www2_guard: read.www2,
         })
     }
 }
@@ -444,6 +458,7 @@ mod tests {
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
             guard: Default::default(),
+            www2_guard: Default::default(),
         }
     }
 
@@ -567,6 +582,46 @@ mod tests {
         store.lock.forget(|| store.delete(&home())).unwrap();
         assert!(!back(&profiles, "4").unwrap());
         assert!(at().is_none());
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    /// A run goes on only as the account it started for, and only for a profile
+    /// that is still there: another account's stored sign-in is refused before
+    /// anything is asked of it or sent, and so is a removed profile's.
+    #[test]
+    fn a_run_never_takes_another_accounts_sign_in() {
+        let dir = temp_dir("account");
+        let store = LoginStore::with_vault(Vault::new(MemoryKeys::new(), &dir));
+        let there = || Ok(serde_json::from_str(r#"{"home":{}}"#).unwrap());
+        let mine = dummy().username;
+        let other = Login {
+            username: Secret::new("someone-else"),
+            ..dummy()
+        };
+        store.put(&home(), &other).unwrap();
+        let e = store
+            .renew(
+                there,
+                &home(),
+                &mine,
+                |_| panic!("looked at another account's sign-in"),
+                |_, _| panic!("sent something as another account"),
+            )
+            .map(drop)
+            .unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (3, Some(Reason::AccountMismatch)), "{e}");
+        let kept = store.get(&home()).unwrap().unwrap();
+        assert_eq!(kept.username.expose(), "someone-else");
+
+        store.put(&home(), &dummy()).unwrap();
+        let gone = store.renew(
+            || Ok(Profiles::new()),
+            &home(),
+            &mine,
+            |_| true,
+            |_, _| panic!("sent something for a removed profile"),
+        );
+        assert!(gone.is_err());
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 

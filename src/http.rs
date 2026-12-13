@@ -268,6 +268,21 @@ fn without_url(e: &reqwest::Error) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Being offline judges no password: a connection that did not open sent
+    /// nothing, and one that closed without an answer may have.
+    #[test]
+    fn a_request_is_sent_only_over_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let client = Client::new().unwrap();
+        let post = || client.try_send(Request::post(&url, "application/json", "{}"));
+        let server = std::thread::spawn(move || drop(listener.accept().unwrap()));
+        assert!(post().err().unwrap().0);
+        server.join().unwrap();
+        // The listener went with the thread.
+        assert!(!post().err().unwrap().0);
+    }
+
     use super::*;
 
     #[test]

@@ -522,6 +522,14 @@ fn write(w: &mut RecordsWriter<impl Write>, v: &Value) -> Result<(), CliError> {
     Ok(())
 }
 
+/// What a skipped certificate says: the error, and what a person can do.
+pub fn with_remedy(e: &CliError) -> String {
+    match e.remedy() {
+        Some(remedy) => format!("{} ({remedy})", e.message()),
+        None => e.message().to_string(),
+    }
+}
+
 /// A child's stream.
 pub fn export_child<W: Write>(
     e: &Enrollment,
@@ -543,8 +551,14 @@ pub fn export_child<W: Write>(
                 write(&mut w, &certificate_reference(c, pdf.len(), &pulled_at))?;
                 write(&mut w, &binary(&certificate_id(c), "application/pdf", &pdf, &pulled_at))?;
             }
-            Err(err) if err.is_auth() => return Err(err),
-            Err(err) => w.skip(Skip::from_error("DocumentReference", &certificate_id(c), &err)),
+            // Its sign-in is its own: nothing else of the stream needs it.
+            Err(err) => {
+                let skip = Skip::from_error("DocumentReference", &certificate_id(c), &err);
+                w.skip(Skip {
+                    reason: with_remedy(&err),
+                    ..skip
+                });
+            }
         }
         Ok(())
     })();

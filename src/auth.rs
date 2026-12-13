@@ -100,6 +100,7 @@ fn login_in(
         signed_in_at: Some(now.clone()),
         used_at: Some(now),
         guard: PasswordGuard::for_new_password()?,
+        www2_guard: PasswordGuard::for_new_password()?,
     };
     keep(&mut login, tokens);
     store_signin(&store.lock, load, signed_in, |_| store.put(signed_in, &login))?;
@@ -148,9 +149,30 @@ fn way_on(profile: &ProfileName, block: &PasswordBlock) -> String {
 fn blocked(profile: &ProfileName, block: &PasswordBlock) -> CliError {
     CliError::Auth(format!(
         "the password stored for profile `{profile}` was sent on {}, and CBR {}; it is not sent \
-         again by itself, since failed sign-ins lock the account",
+         again {}, since failed sign-ins can lock the account",
         block.at,
-        block.why.said()
+        block.why.said(),
+        until(block)
+    ))
+    .because(block.why.reason())
+    .with_remedy(way_on(profile, block))
+}
+
+fn until(block: &PasswordBlock) -> String {
+    match &block.again_at {
+        Some(at) => format!("before {at}"),
+        None => "by itself".into(),
+    }
+}
+
+/// [`blocked`] by the certificate's sign-in, which stops that alone.
+fn www2_blocked(profile: &ProfileName, block: &PasswordBlock) -> CliError {
+    CliError::Auth(format!(
+        "the password stored for profile `{profile}` was sent to www2.cordblood.com for a certificate on {}, and it \
+         {}; it is not sent there again {}. Everything but the certificates is read as before",
+        block.at,
+        block.why.said(),
+        until(block)
     ))
     .because(block.why.reason())
     .with_remedy(way_on(profile, block))
@@ -197,9 +219,12 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
     let (stored, login) = held_by(&LoginStore::open()?, stored_profile, &mut *say)?;
     let now = crate::time::now();
     let record = login.as_ref().and_then(|l| l.guard.record().cloned());
+    let www2 = login.as_ref().and_then(|l| l.www2_guard.record().cloned());
     let stopped = login.as_ref().is_some_and(|l| l.guard.blocked(now).is_some());
     let token_valid = login.as_ref().is_some_and(fresh);
-    let usable = login.is_some() && (!stopped || token_valid);
+    // The refresh token needs no password; a refused one is not kept.
+    let renews = login.as_ref().is_some_and(|l| !stopped || l.refresh_token.is_some());
+    let usable = renews || token_valid;
     let mut status = AuthStatus::new(true, usable, AuthMethod::Password);
     status.account = Some(profile.to_string());
     status.credential_in_keychain = Some(stored);
@@ -211,9 +236,12 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         v["signed_in_at"] = json!(signed_in_at);
         v["used_at"] = json!(used_at);
         v["token_expires_at"] = json!(token_expires_at);
-        v["renews_itself"] = json!(login.is_some() && !stopped);
+        v["renews_itself"] = json!(renews);
         if let Some(b) = &record {
             v["password_block"] = block_json(b);
+        }
+        if let Some(b) = &www2 {
+            v["certificate_block"] = block_json(b);
         }
         output::json(&v);
     } else {
@@ -233,6 +261,10 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         } else if login.is_some() {
             println!("Renewal:       renews the token, or signs in again with the stored password");
         }
+        if let Some(b) = &www2 {
+            println!("Certificates:  {}", www2_blocked(profile, b).message());
+            println!("               {}", way_on(profile, b));
+        }
     }
     Ok(())
 }
@@ -250,20 +282,31 @@ pub fn retry(
     let what = "send the stored password once more";
     confirm::require_confirmable(force, common.interactive(), what)?;
     let mut reader = Reader::open(config, profile, common.quiet)?;
-    let Some(block) = reader.login.guard.record().cloned() else {
+    // CBR's own sign-in first: its record stops the certificate's as well.
+    let own = reader.login.guard.record().cloned();
+    let www2 = reader.login.www2_guard.record().cloned();
+    let (Some(block), certificates) = (own.clone().or(www2), own.is_none()) else {
         return Err(CliError::Usage(format!(
             "nothing stops the password stored for profile `{}`: every command sends it when it has to",
             profile.name()
         )));
     };
     let question = format!(
-        "The password was sent on {} and CBR {}. Send it once more? A failed sign-in counts toward the \
+        "The password was sent{} on {} and CBR {}. Send it once more? A failed sign-in counts toward the \
          account's lock",
+        if certificates {
+            " to www2.cordblood.com for a certificate"
+        } else {
+            ""
+        },
         block.at,
         block.why.said()
     );
     confirm::confirm(force, &question)?;
-    reader.renew(Sender::Person)?;
+    match certificates {
+        false => reader.renew(Sender::Person(&block))?,
+        true => drop(reader.new_user_token(Sender::Person(&block))?),
+    }
     if common.json {
         output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true }));
     } else if !common.quiet {
@@ -468,14 +511,14 @@ impl Reader {
     /// unless an earlier try of it stops this one.
     /// With [`Sender::Person`] the password is sent, whatever the refresh token
     /// would give. A failure is the run's one ([`RunRenewal`]).
-    fn renew(&mut self, sender: Sender) -> Result<(), CliError> {
+    fn renew(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
         let renewal = std::mem::take(&mut self.renewal);
         let done = renewal.renew(|| self.renew_now(sender));
         self.renewal = renewal;
         done
     }
 
-    fn renew_now(&mut self, sender: Sender) -> Result<(), CliError> {
+    fn renew_now(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
         if self.signed_in {
             return Err(CliError::Auth("CBR refused a token it issued in this run".into()));
         }
@@ -491,8 +534,8 @@ impl Reader {
             &self.login.username,
             |stored| match sender {
                 Sender::Run => held_token(stored) == mine || !fresh(stored),
-                // Another one was stored meanwhile: there is nothing to retry.
-                Sender::Person => stored.guard.record().is_some(),
+                // `send_password` compares what is there with what was confirmed.
+                Sender::Person(_) => true,
             },
             |stored, save| {
                 http.within(RENEWAL_LIMIT, || {
@@ -503,13 +546,22 @@ impl Reader {
                                 keep(stored, t);
                                 return Ok(());
                             }
-                            Err(e) if e.is_auth() => {}
+                            Err(e) if e.is_auth() => {
+                                // Over for sure: `auth status` must not count on them.
+                                (stored.refresh_token, stored.id_token) = (None, None);
+                                if stored.guard.blocked(crate::time::now()).is_some() {
+                                    // Nothing below stores that then.
+                                    let _ = save(stored);
+                                }
+                            }
                             Err(e) => return Err(e),
                         }
                     }
-                    // Over for sure: `auth status` must not call it valid.
-                    stored.id_token = None;
-                    let t = send_stored(stored, profile, sender, save, |l| {
+                    if sender == Sender::Run {
+                        // Over for sure: `auth status` must not call it valid.
+                        stored.id_token = None;
+                    }
+                    let t = send_stored(stored, profile, Site::Cbr, sender, save, |l| {
                         asked.set(true);
                         if !quiet {
                             eprintln!("the stored token has ended; signing in again");
@@ -524,17 +576,22 @@ impl Reader {
         );
         self.signed_in |= asked.get();
         let (login, unstored) = renewed?;
-        self.take(login, unstored);
-        Ok(())
+        self.take(sender, login, unstored)
     }
 
     /// Go on with the sign-in as it is stored now.
-    fn take(&mut self, login: Login, unstored: Option<CliError>) {
+    fn take(&mut self, sender: Sender<'_>, login: Login, unstored: Option<CliError>) -> Result<(), CliError> {
         self.seen = login.seen();
         self.login = login;
-        if let Some(e) = unstored {
-            self.write_backs.run(|| Err(e));
+        match (sender, unstored) {
+            (Sender::Run, Some(e)) => drop(self.write_backs.run(|| Err(e))),
+            // The record is still there, and stops the next command.
+            (Sender::Person(_), Some(e)) => {
+                return Err(e.with_note("the password signed in, but that could not be stored, so commands still stop"))
+            }
+            (_, None) => {}
         }
+        Ok(())
     }
 
     /// Keep the time of the read, and nothing else: the stored tokens can be
@@ -605,16 +662,17 @@ impl Reader {
             return Ok(copy(t));
         }
         let renewal = std::mem::take(&mut self.user_tokens);
-        let done = renewal.renew(|| self.new_user_token());
+        let done = renewal.renew(|| self.new_user_token(Sender::Run));
         self.user_tokens = renewal;
         done
     }
 
-    fn new_user_token(&mut self) -> Result<Secret, CliError> {
+    /// The password is the stored one, so the lock is the same, and CBR's record
+    /// stops it too. What `www2` answers is on a record of its own.
+    fn new_user_token(&mut self, sender: Sender<'_>) -> Result<Secret, CliError> {
         let url = format!("{}/User/AuthenticateOnly", self.endpoints.www2);
         let (http, profile) = (&self.http, self.profile.name());
         let token = Cell::new(None);
-        // The same stored password, so the same lock and the same record.
         let (login, unstored) = self.store.renew(
             || configured(&self.config),
             &self.profile,
@@ -622,13 +680,16 @@ impl Reader {
             |_| true,
             |stored, save| {
                 http.within(RENEWAL_LIMIT, || {
-                    let t = send_stored(stored, profile, Sender::Run, save, |l| user_token_of(http, &url, l))?;
-                    token.set(Some(t));
+                    if let Some(b) = stored.guard.blocked(crate::time::now()) {
+                        return Err(blocked(profile, b));
+                    }
+                    let send = |l: &Login| user_token_of(http, &url, l);
+                    token.set(Some(send_stored(stored, profile, Site::Www2, sender, save, send)?));
                     Ok(())
                 })
             },
         )?;
-        self.take(login, unstored);
+        self.take(sender, login, unstored)?;
         let t: Secret = token.into_inner().expect("set by the sign-in");
         self.user_token = Some(copy(&t));
         Ok(t)
@@ -651,31 +712,57 @@ fn held_token(login: &Login) -> Option<String> {
     login.id_token.as_ref().map(|t| t.expose().to_string())
 }
 
+/// Where the stored password goes, each with a record of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Site {
+    Cbr,
+    Www2,
+}
+
+impl Site {
+    fn guard(self, login: &mut Login) -> &mut PasswordGuard {
+        match self {
+            Site::Cbr => &mut login.guard,
+            Site::Www2 => &mut login.www2_guard,
+        }
+    }
+}
+
 /// [`send_password`] with the password of `stored`.
 fn send_stored<T>(
     stored: &mut Login,
     profile: &ProfileName,
-    sender: Sender,
+    site: Site,
+    sender: Sender<'_>,
     save: &dyn Fn(&Login) -> Result<(), CliError>,
     send: impl FnOnce(&Login) -> Result<T, Unsigned>,
 ) -> Result<T, CliError> {
-    let now = crate::time::now();
+    let sent = Cell::new(false);
     send_password(
         stored,
-        |l| &mut l.guard,
-        now,
+        |l| site.guard(l),
+        crate::time::now(),
         sender,
         save,
-        |b| blocked(profile, b),
-        send,
+        |b| match site {
+            Site::Cbr => blocked(profile, b),
+            Site::Www2 => www2_blocked(profile, b),
+        },
+        |l| {
+            sent.set(true);
+            send(l)
+        },
     )
-    .map_err(|e| {
+    .map_err(|e| match site.guard(stored).record() {
+        // Nothing was sent: the error says itself what to do.
+        _ if !sent.get() => e,
         // The first run it happened to says what to do too.
-        match stored.guard.record() {
-            Some(b) if b.why == Why::Refused || e.remedy().is_none() => e.with_remedy(way_on(profile, b)),
-            None if e.is_auth() && e.remedy().is_none() => e.with_remedy(sign_in_again(profile)),
-            _ => e,
+        Some(b) if b.why == Why::Refused || e.remedy().is_none() => e.with_remedy(way_on(profile, b)),
+        // A block at the edge is not lifted by another password.
+        None if e.is_auth() && e.remedy().is_none() && e.reason() != Some(Reason::Forbidden) => {
+            e.with_remedy(sign_in_again(profile))
         }
+        _ => e,
     })
 }
 
@@ -699,7 +786,12 @@ fn user_token_of(http: &Client, url: &str, login: &Login) -> Result<Secret, Unsi
         403 => Err(Unsigned::untried(
             CliError::Auth("www2.cordblood.com refused the sign-in (403)".into()).because(Reason::Forbidden),
         )),
-        _ if !a.ok() => Err(Unsigned::untried(CliError::Upstream(format!(
+        429 | 500.. => Err(Unsigned::untried(CliError::Upstream(format!(
+            "www2.cordblood.com answered {} to the sign-in",
+            a.status
+        )))),
+        // Any other status may say something of the password.
+        _ if !a.ok() => Err(unknown(CliError::Upstream(format!(
             "www2.cordblood.com answered {} to the sign-in",
             a.status
         )))),
@@ -786,6 +878,7 @@ mod tests {
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
             guard: Default::default(),
+            www2_guard: Default::default(),
         }
     }
 

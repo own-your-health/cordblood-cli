@@ -20,7 +20,7 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   GET, under the client API's root, and checked before anything is sent.
 - It stores one vault entry per profile, named by its storage name: the email, the password, the
   refresh token, the ID token with its expiry, and two times. Beside them is what
-  came of the last try of the password when it did not sign in: why, when, and a
+  came of the last try of the password at CBR, and at `www2`, when it did not sign in: why, when, and a
   random id of that password, neither the password nor a hash of it. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/cordblood/vault/`, with one key in the keychain (service

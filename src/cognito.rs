@@ -198,7 +198,7 @@ fn other_challenge(name: &str) -> CliError {
         "CBR's sign-in asks for `{}`, which cordblood does not answer: it signs in with a password alone",
         if name.is_empty() { "nothing it names" } else { name }
     ))
-    .because(Reason::CredentialRefused)
+    .because(Why::NeedsPerson.reason())
     .with_remedy("sign in once at clients.cordblood.com and finish what it asks; docs/api.md, \"Signing in\"")
 }
 

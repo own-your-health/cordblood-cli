@@ -28,6 +28,9 @@ fn fixture(path: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// What another cordblood does while a request is being answered.
+type Change = Box<dyn FnOnce() + Send>;
+
 /// What comes of a password that is right by itself.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Fault {
@@ -56,13 +59,14 @@ pub struct State {
     pending: Option<(BigUint, String)>,
     /// Every request line, in order.
     pub requests: Vec<String>,
-    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    pub meanwhile: Option<Change>,
+    pub on_request: Option<(&'static str, Change)>,
     /// Requests whose path holds the first are answered this much later.
     pub slow: Option<(&'static str, std::time::Duration)>,
     /// The invoice file answers 500.
     pub invoice_broken: bool,
-    /// `www2` answers its sign-in with a 401.
-    pub www2_refuses: bool,
+    /// The status `www2` answers its sign-in with, when it is not a token.
+    pub www2_status: Option<u16>,
     /// What Cognito answers to a password, when it is not its tokens.
     pub fault: Option<Fault>,
 }
@@ -119,6 +123,11 @@ impl Mock {
     /// found back.
     pub fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
         self.state.lock().unwrap().meanwhile = Some(Box::new(change));
+    }
+
+    /// [`meanwhile`](Self::meanwhile) for the next request to `path`.
+    pub fn on_request(&self, path: &'static str, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().on_request = Some((path, Box::new(change)));
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -227,6 +236,13 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
     if let Some(change) = meanwhile {
         change();
     }
+    let due = {
+        let mut s = state.lock().unwrap();
+        s.on_request.take_if(|(path, _)| req.path.contains(*path))
+    };
+    if let Some((_, change)) = due {
+        change();
+    }
     let slow = state.lock().unwrap().slow;
     if let Some((_, by)) = slow.filter(|(path, _)| req.path.contains(path)) {
         std::thread::sleep(by);
@@ -285,7 +301,10 @@ fn route(req: &Req, state: &Arc<Mutex<State>>, root: &str) -> Resp {
     }
     if p == "/www2/User/AuthenticateOnly" {
         let v = req.json();
-        if state.lock().unwrap().www2_refuses || req.header("cwpapikey") != Some(cordblood::auth::WWW2_KEY) {
+        if let Some(status) = state.lock().unwrap().www2_status {
+            return json_resp(status, "{}");
+        }
+        if req.header("cwpapikey") != Some(cordblood::auth::WWW2_KEY) {
             return json_resp(401, "{}");
         }
         if v["email"] == EMAIL && v["password"] == PASSWORD {

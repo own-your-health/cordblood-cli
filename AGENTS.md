@@ -15,6 +15,8 @@ medical-common (`pk-med-*`), pinned to tags.
 | `src/cognito.rs` | The Cognito sign-in and renewal |
 | `src/http.rs` | The hosts, the test root override, one HTTP client |
 | `src/auth.rs` | `auth *`, and `Reader`: client API reads that renew the token |
+| `src/password_guard.rs` | What came of the last try of a stored password, and the one way to send it without a person. Knows no portal; the same file in other CLIs, until cli-common has it |
+| `src/reauth.rs` | One renewal per run. Goes at the next cli-common pin |
 | `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
 | `src/cbr.rs` | The client API's answers: holder, enrollments, children, units; the certificate |
 | `src/billing.rs` | BillingPlatform: the sign-in link, the ledger, invoice PDFs |
@@ -53,16 +55,19 @@ first.
 ## CBR
 
 Read `docs/api.md` before changing a request. Every refused sign-in counts
-toward the account's lock. Never retry a refused sign-in. A command signs in
-with the password at most once, and only after the refresh token is
-refused (`Reader`, `src/reauth.rs`), failed or not. That runs inside
+toward the account's lock. Never retry a refused sign-in without a person:
+only `auth retry`, after asking (or with `--force`), sends a stored password
+that is on record. A command signs in with the password at most once, and only
+after the refresh token is refused (`Reader`, `src/reauth.rs`), failed or not;
+`auth retry` sends it without trying the refresh token. That runs inside
 `LoginStore::renew`, which reads the stored sign-in again under the lock. The
-stored password goes through `send_password` only (`src/password_guard.rs`, which
-knows no portal), the certificate's sign-in at `www2` included: it is on record
-before it is sent, and a try that did not sign in stops the next command. A new
-answer of CBR is `Unsigned::untried` only when it shows that the password was not
-judged. Send only the requests the portal itself sends; in
-particular, no SQL of cordblood's own to BillingPlatform.
+stored password goes through `send_password` only (`src/password_guard.rs`,
+which knows no portal), the certificate's sign-in at `www2` included, with a
+record of its own that stops that alone: it is on record before it is sent,
+and a try that did not sign in stops the next command. A new answer of CBR is
+`Unsigned::untried` only when it shows that the password was not judged. Send
+only the requests the portal itself sends; in particular, no SQL of
+cordblood's own to BillingPlatform.
 
 ## Tests are offline, always
 

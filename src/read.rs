@@ -427,6 +427,11 @@ pub fn download_all<S: Billing + Certificates>(
                 crate::fsutil::write_private(&path, &bytes)?;
                 done.push(saved(&doc, &path, bytes.len()));
             }
+            // A certificate has a sign-in of its own: the invoices do not need it.
+            Err(e) if matches!(source, Source::Certificate(_)) => {
+                let code = e.reason().map_or(pk_cli_documents::SKIP_UPSTREAM, |r| r.slug());
+                skipped.push(SkippedDocument::new(doc.id.clone(), records::with_remedy(&e)).with_code(code));
+            }
             Err(e) if e.is_auth() => return Err(e),
             Err(e) => skipped
                 .push(SkippedDocument::new(doc.id.clone(), e.message()).with_code(pk_cli_documents::SKIP_UPSTREAM)),

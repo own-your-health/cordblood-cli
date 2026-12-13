@@ -62,8 +62,9 @@ password, also exits 3: cordblood answers none of them.
 
 Each refused sign-in counts toward the account's lock. cordblood makes one
 attempt for `auth login`, and in a later command at most one password
-sign-in per run. That happens only after the refresh token is refused, under
-cordblood's lock and within 60 seconds. What its answer says of the stored
+sign-in per run. That happens only after the refresh token is refused, except
+in `auth retry`, which sends the stored password without trying the refresh
+token, under cordblood's lock and within 60 seconds. What its answer says of the stored
 password:
 
 | Answer | Next command |
@@ -81,9 +82,11 @@ After its Cognito sign-in, the portal also signs in to `www2`:
 public web key>` and body `{"email", "password"}`. The answer's `token` is
 the user token, which the certificate link takes as `tk`. cordblood makes
 this call only when it reads a certificate, at most once per run. The password is
-the same stored one, so it is on the same record: a 401 (which does not say
-whether the password or the key is wrong), an answer with no token or none at all
-is `outcome_unknown`; a 403, 429 or 5xx is not judged.
+the same stored one, so CBR's record stops this call too. What comes of it is on a
+record of its own, since it may be this host or the key that fails: a 401 (which
+does not say whether the password or the key is wrong), any other status, an
+answer with no token or none at all is `outcome_unknown`; a 403 (a block at its
+edge), 429 or 5xx is not judged.
 
 ## Reading
 
