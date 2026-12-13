@@ -14,7 +14,8 @@
 - `auth retry`: asks, then sends the stored password once more (`auth-retry/v1`;
   `--force` without a terminal). `auth login --overwrite` clears the record too,
   with the same password as well.
-- `auth status` has `password_block` (`why`, `at`, `again_at`) while there is a
+- `auth status` has `password_block` (`reason`, `at`, and `again_at` where a
+  command may try once more) while there is a
   record, and `authenticated` is false while it stops commands and the stored
   token has ended.
 - Fixed: two commands at once could write an older token over a newer one, and

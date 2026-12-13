@@ -178,6 +178,15 @@ fn held_by(
     })
 }
 
+/// `password_block` in `auth-status/v1`, as cli-common v0.57.0 prints it.
+fn block_json(b: &PasswordBlock) -> serde_json::Value {
+    let mut v = json!({ "reason": b.why.reason().slug(), "at": b.at });
+    if let Some(at) = &b.again_at {
+        v["again_at"] = json!(at);
+    }
+    v
+}
+
 /// `auth status`: local facts only, no request.
 pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), CliError> {
     let profile = stored_profile.name();
@@ -204,7 +213,7 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         v["token_expires_at"] = json!(token_expires_at);
         v["renews_itself"] = json!(login.is_some() && !stopped);
         if let Some(b) = &record {
-            v["password_block"] = json!({ "why": b.why, "at": b.at, "again_at": b.again_at });
+            v["password_block"] = block_json(b);
         }
         output::json(&v);
     } else {
