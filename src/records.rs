@@ -535,7 +535,7 @@ pub fn with_remedy(e: &CliError) -> String {
 pub fn export_child<W: Write>(
     e: &Enrollment,
     c: &Child,
-    certs: &mut dyn Certificates,
+    source: &mut dyn Certificates,
     out: W,
 ) -> Result<Finished, CliError> {
     let pulled_at = crate::time::now_rfc3339();
@@ -547,7 +547,7 @@ pub fn export_child<W: Write>(
         for u in &c.units {
             write(&mut w, &specimen(c, u, &pulled_at))?;
         }
-        match certs.certificate(c)? {
+        match source.certificate(c)? {
             Ok(pdf) => {
                 write(&mut w, &certificate_reference(c, pdf.len(), &pulled_at))?;
                 write(&mut w, &binary(&certificate_id(c), "application/pdf", &pdf, &pulled_at))?;
