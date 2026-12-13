@@ -598,7 +598,7 @@ fn a_password_that_did_not_sign_in_is_sent_once() {
         // Nothing is left to retry, and nothing is sent.
         let again = retry(&["--force", "--json"]).success();
         let again: Value = serde_json::from_slice(&again.get_output().stdout).unwrap();
-        assert_eq!(again["signed_in"], true, "{again}");
+        assert_eq!((&again["signed_in"], &again["sent"]), (&true.into(), &false.into()));
         assert_eq!(w.mock.sign_ins(), 4);
     }
 
@@ -761,7 +761,7 @@ fn a_password_cbr_refused_is_not_sent_to_www2() {
         let args = ["auth", "retry", "--force", "--json", "--profile", "home"];
         let out = w.cmd().args(args).assert().success();
         let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-        assert_eq!(v["schema"], "auth-retry/v1");
+        assert_eq!((&v["schema"], &v["sent"]), (&"auth-retry/v1".into(), &true.into()));
         let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
         let tried = v["sign_in"].as_str().unwrap().to_string();
         assert_eq!(

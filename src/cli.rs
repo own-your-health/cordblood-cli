@@ -104,6 +104,9 @@ pub enum AuthCmd {
     /// first; without a terminal it needs --force (exit 6). For another password
     /// use `auth login --overwrite`. Certificates have a sign-in of their own:
     /// with both stopped this tries CBR's first, and run again, the certificates'.
+    ///
+    /// With nothing to retry it sends nothing and is exit 0: `sent` is false, and
+    /// `signed_in` says only that a sign-in is stored.
     Retry {
         /// Do not ask.
         #[arg(long)]

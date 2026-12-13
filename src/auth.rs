@@ -286,10 +286,12 @@ pub fn retry(
     let own = reader.login.guard.record().cloned();
     let www2 = reader.login.www2_guard.record().cloned();
     let (Some(block), certificates) = (own.clone().or(www2), own.is_none()) else {
-        // No record holds the password back, so the next command signs in with
-        // it when it has to: what `auth status` calls signed in.
+        // `signed_in` says that a sign-in is stored, as `auth status` does. Nobody
+        // asked whether its password is right: `sent`.
         if common.json {
-            output::json(&json!({ "schema": "auth-retry/v1", "signed_in": true, "certificates_blocked": false }));
+            output::json(
+                &json!({ "schema": "auth-retry/v1", "signed_in": true, "sent": false, "certificates_blocked": false }),
+            );
         } else if !common.quiet {
             eprintln!(
                 "nothing to retry: no failed try holds back the password stored for profile `{}`",
@@ -322,7 +324,7 @@ pub fn retry(
         // `auth-retry/v1`, and two fields of cordblood's own.
         output::json(&json!({
             "schema": "auth-retry/v1",
-            "signed_in": true,
+            "signed_in": true, "sent": true,
             "sign_in": if certificates { "certificates" } else { "cbr" },
             "certificates_blocked": still,
         }));
