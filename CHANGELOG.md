@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.3.0
+
+- **Breaking: `error.reason` for a sign-in that CBR refuses says which of three
+  it is.** `credential_refused` was all of them. Now it is `password_refused`,
+  `account_locked` (too many tries) or `password_needs_person` (a code or a
+  reset), from `auth login` too. The exit code stays 3. A 403 at the edge of
+  `www2.cordblood.com` has `forbidden`.
+- **Breaking: a certificate that cannot be read ends neither `documents download
+  --all` nor a child's `records export`.** It is in `skipped` with the reason and
+  what to do, and the exit code is 0. A refused certificate was exit 3 with
+  nothing after it.
+- **Breaking: `auth status --json` can have `authenticated` and `renews_itself`
+  false with a sign-in stored**: once the refresh token was refused and the
+  password is held back. Both were true whenever a sign-in was stored.
+- Fixed: a stored password that did not sign in was sent again by every later
+  command, which can lock the account. What came of a try is now kept beside the
+  password. After one of the three reasons above no later command sends it (exit
+  3, the same `error.reason`). After a try without a readable answer one command
+  sends it once more, 15 minutes later (`password_outcome_unknown`). A rate limit,
+  a server error or no connection does not count.
+- The sign-in for a certificate (`www2.cordblood.com`) sends the same password and
+  has a record of its own, which stops the certificates only. CBR's own record
+  stops both.
+- `auth retry`: asks, then sends the stored password once more (`auth-retry/v1`;
+  `--force` without a terminal). It says which of the two sign-ins it tried
+  (`sign_in`) and whether certificates are still skipped (`certificates_blocked`). `auth login --overwrite` clears both records,
+  with the same password as well.
+- `auth status` has `password_block` and `certificate_block` (`reason`, `at`, and
+  `again_at` where a command may try once more) while there is a record.
+- Fixed: two commands at once could write an older token over a newer one, and
+  send an old password while `auth login` stored a new one. A renewal now runs
+  under the lock and reads the stored sign-in again there. After a read only its
+  time is written.
+- The first renewal that fails in a command is its last.
+- Going back to 0.2.0 works, and sends a refused password again.
+
 ## 0.2.0
 
 - **Breaking: every command that uses a sign-in names its profile with

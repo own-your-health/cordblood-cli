@@ -98,6 +98,20 @@ pub enum AuthCmd {
     /// Whether a sign-in is stored for --profile, and when it was last used
     /// (auth-status/v1). Sends no request.
     Status,
+    /// Send the stored password once more, after a try that did not sign in
+    /// stopped the commands from doing so (auth-retry/v1): no answer came twice,
+    /// or the password is right again. `auth status` says why they stopped. Asks
+    /// first; without a terminal it needs --force (exit 6). For another password
+    /// use `auth login --overwrite`. Certificates have a sign-in of their own:
+    /// with both stopped this tries CBR's first, and run again, the certificates'.
+    ///
+    /// With nothing to retry it sends nothing and is exit 0: `sent` is false, and
+    /// `signed_in` says only that a sign-in is stored.
+    Retry {
+        /// Do not ask.
+        #[arg(long)]
+        force: bool,
+    },
     /// Remove the stored email, password and tokens for --profile
     /// (auth-logout/v1).
     Logout,

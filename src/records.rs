@@ -512,9 +512,10 @@ pub trait Billing {
     fn invoice_pdf(&mut self, e: &Enrollment, invoice: &Entry) -> Result<(String, Vec<u8>), CliError>;
 }
 
-/// What a child's stream reads: the certificate.
+/// What a child's stream reads: the certificate. The inner error is the
+/// certificate's alone, the outer one the run's.
 pub trait Certificates {
-    fn certificate(&mut self, c: &Child) -> Result<Vec<u8>, CliError>;
+    fn certificate(&mut self, c: &Child) -> Result<Result<Vec<u8>, CliError>, CliError>;
 }
 
 fn write(w: &mut RecordsWriter<impl Write>, v: &Value) -> Result<(), CliError> {
@@ -522,11 +523,19 @@ fn write(w: &mut RecordsWriter<impl Write>, v: &Value) -> Result<(), CliError> {
     Ok(())
 }
 
+/// What a skipped certificate says: the error, and what a person can do.
+pub fn with_remedy(e: &CliError) -> String {
+    match e.remedy() {
+        Some(remedy) => format!("{} ({remedy})", e.message()),
+        None => e.message().to_string(),
+    }
+}
+
 /// A child's stream.
 pub fn export_child<W: Write>(
     e: &Enrollment,
     c: &Child,
-    certs: &mut dyn Certificates,
+    source: &mut dyn Certificates,
     out: W,
 ) -> Result<Finished, CliError> {
     let pulled_at = crate::time::now_rfc3339();
@@ -538,13 +547,19 @@ pub fn export_child<W: Write>(
         for u in &c.units {
             write(&mut w, &specimen(c, u, &pulled_at))?;
         }
-        match certs.certificate(c) {
+        match source.certificate(c)? {
             Ok(pdf) => {
                 write(&mut w, &certificate_reference(c, pdf.len(), &pulled_at))?;
                 write(&mut w, &binary(&certificate_id(c), "application/pdf", &pdf, &pulled_at))?;
             }
-            Err(err) if err.is_auth() => return Err(err),
-            Err(err) => w.skip(Skip::from_error("DocumentReference", &certificate_id(c), &err)),
+            // Its sign-in is its own: nothing else of the stream needs it.
+            Err(err) => {
+                let skip = Skip::from_error("DocumentReference", &certificate_id(c), &err);
+                w.skip(Skip {
+                    reason: with_remedy(&err),
+                    ..skip
+                });
+            }
         }
         Ok(())
     })();

@@ -18,6 +18,8 @@ use serde_json::{json, Value};
 
 pub const EMAIL: &str = "alex@example.com";
 pub const PASSWORD: &str = "synthetic pass 1";
+/// Another account, with the same password.
+pub const OTHER_EMAIL: &str = "sam@example.com";
 const USER_ID: &str = "00000000-0000-4000-8000-000000000001";
 const SALT: &str = "0a1b2c3d4e5f";
 const SESSION: &str = "example-billing-session";
@@ -26,6 +28,22 @@ pub const PDF: &[u8] = b"%PDF-1.4\n% synthetic\n%%EOF\n";
 
 fn fixture(path: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+/// What another cordblood does while a request is being answered.
+type Change = Box<dyn FnOnce() + Send>;
+
+/// What comes of a password that is right by itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fault {
+    /// The password was changed at the portal.
+    Wrong,
+    AttemptsExceeded,
+    /// A code by text message.
+    Code,
+    /// The connection closes.
+    NoAnswer,
+    ServerError,
 }
 
 #[derive(Default)]
@@ -43,11 +61,16 @@ pub struct State {
     pending: Option<(BigUint, String)>,
     /// Every request line, in order.
     pub requests: Vec<String>,
-    pub meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    pub meanwhile: Option<Change>,
+    pub on_request: Option<(&'static str, Change)>,
     /// Requests whose path holds the first are answered this much later.
     pub slow: Option<(&'static str, std::time::Duration)>,
     /// The invoice file answers 500.
     pub invoice_broken: bool,
+    /// The status `www2` answers its sign-in with, when it is not a token.
+    pub www2_status: Option<u16>,
+    /// What Cognito answers to a password, when it is not its tokens.
+    pub fault: Option<Fault>,
 }
 
 pub struct Mock {
@@ -102,6 +125,11 @@ impl Mock {
     /// found back.
     pub fn meanwhile(&self, change: impl FnOnce() + Send + 'static) {
         self.state.lock().unwrap().meanwhile = Some(Box::new(change));
+    }
+
+    /// [`meanwhile`](Self::meanwhile) for the next request to `path`.
+    pub fn on_request(&self, path: &'static str, change: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().on_request = Some((path, Box::new(change)));
     }
 
     pub fn requests(&self) -> Vec<String> {
@@ -210,6 +238,13 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
     if let Some(change) = meanwhile {
         change();
     }
+    let due = {
+        let mut s = state.lock().unwrap();
+        s.on_request.take_if(|(path, _)| req.path.contains(*path))
+    };
+    if let Some((_, change)) = due {
+        change();
+    }
     let slow = state.lock().unwrap().slow;
     if let Some((_, by)) = slow.filter(|(path, _)| req.path.contains(path)) {
         std::thread::sleep(by);
@@ -220,6 +255,10 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
         .requests
         .push(format!("{} {}", req.method, req.path));
     let resp = route(&req, state, root);
+    // No answer: the connection closes.
+    if resp.status == 0 {
+        return;
+    }
     let mut out = format!(
         "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         resp.status,
@@ -264,6 +303,9 @@ fn route(req: &Req, state: &Arc<Mutex<State>>, root: &str) -> Resp {
     }
     if p == "/www2/User/AuthenticateOnly" {
         let v = req.json();
+        if let Some(status) = state.lock().unwrap().www2_status {
+            return json_resp(status, "{}");
+        }
         if req.header("cwpapikey") != Some(cordblood::auth::WWW2_KEY) {
             return json_resp(401, "{}");
         }
@@ -308,7 +350,7 @@ fn cognito(req: &Req, state: &Arc<Mutex<State>>) -> Resp {
     let mut s = state.lock().unwrap();
     match (target.as_str(), v["AuthFlow"].as_str(), v["ChallengeName"].as_str()) {
         ("AWSCognitoIdentityProviderService.InitiateAuth", Some("USER_SRP_AUTH"), _) => {
-            if v["AuthParameters"]["USERNAME"] != EMAIL {
+            if v["AuthParameters"]["USERNAME"] != EMAIL && v["AuthParameters"]["USERNAME"] != OTHER_EMAIL {
                 s.sign_ins += 1;
                 return refused();
             }
@@ -345,6 +387,17 @@ fn cognito(req: &Req, state: &Arc<Mutex<State>>) -> Resp {
             .ok();
             if expected.as_deref() != r["PASSWORD_CLAIM_SIGNATURE"].as_str() {
                 return refused();
+            }
+            match s.fault {
+                None => {}
+                Some(Fault::Wrong) => return refused(),
+                Some(Fault::AttemptsExceeded) => {
+                    let body = json!({"__type": "NotAuthorizedException", "message": "Password attempts exceeded"});
+                    return json_resp(400, body.to_string());
+                }
+                Some(Fault::Code) => return json_resp(200, json!({"ChallengeName": "SMS_MFA"}).to_string()),
+                Some(Fault::NoAnswer) => return json_resp(0, ""),
+                Some(Fault::ServerError) => return json_resp(503, ""),
             }
             s.generation += 1;
             s.id_token = format!("example-id-token-{}", s.generation);

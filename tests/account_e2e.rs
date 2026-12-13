@@ -8,7 +8,7 @@ mod support_bin;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::{Mock, EMAIL, PASSWORD};
+use support::{Fault, Mock, EMAIL, OTHER_EMAIL, PASSWORD};
 
 fn tmp() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -455,7 +455,8 @@ fn a_read_never_writes_over_a_newer_sign_in() {
     assert_eq!(codes.iter().collect::<Vec<_>>(), [Some(0), Some(0)]);
     let s = status();
     assert_ne!(s["signed_in_at"], before, "{s}");
-    assert_eq!(s["signed_in_at"], s["used_at"], "the read wrote over it: {s}");
+    // Its own token was dead by then: it went on with the new sign-in's.
+    assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (0, 2));
 
     let mut commands = [w.cmd(), w.cmd()];
     commands[0].args(["profiles", "remove", "home", "--force"]);
@@ -517,6 +518,438 @@ fn a_sign_in_stores_nothing_for_a_profile_removed_meanwhile() {
                 .count(),
             0
         );
+    }
+}
+
+/// One read, and `auth status` after it: the exit code, `error.reason`, and the
+/// status.
+fn read_then_status(w: &World) -> (Option<i32>, Value, Value) {
+    let json = |args: &[&str]| {
+        let out = w.cmd().args(args).args(["--profile", "home"]).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out.status.code(), v)
+    };
+    let (code, v) = json(&["patients", "list", "--json"]);
+    let (_, status) = json(&["auth", "status", "--json"]);
+    (code, v["error"]["reason"].clone(), status)
+}
+
+/// A password that CBR did not take is sent once, whatever runs after it:
+/// refused, past the limit of tries, asked for a code, or twice without an
+/// answer. Why is in `auth status`. A server error judged nothing, and stops
+/// nothing.
+#[test]
+fn a_password_that_did_not_sign_in_is_sent_once() {
+    let fault = |w: &World, f: Option<Fault>| w.mock.state.lock().unwrap().fault = f;
+    for (f, code, why, reason) in [
+        (Fault::Wrong, 3, "refused", "password_refused"),
+        (Fault::AttemptsExceeded, 3, "locked", "account_locked"),
+        (Fault::Code, 3, "needs_person", "password_needs_person"),
+        (Fault::NoAnswer, 5, "outcome_unknown", "password_outcome_unknown"),
+    ] {
+        let w = World::signed_in();
+        w.mock.revoke_refresh();
+        fault(&w, Some(f));
+        let (first, said, status) = read_then_status(&w);
+        assert_eq!(first, Some(code), "{why}");
+        // The try itself says the same as the commands it stops.
+        assert_eq!(said, if code == 3 { reason.into() } else { Value::Null });
+        assert_eq!(status["authenticated"], false, "{status}");
+        assert_eq!(status["password_block"]["reason"], reason, "{status}");
+        assert!(status["password_block"].get("password_id").is_none(), "{status}");
+        // One without an answer may be tried once more, later.
+        assert_eq!(
+            status["password_block"].get("again_at").is_some(),
+            why == "outcome_unknown"
+        );
+        for _ in 0..2 {
+            let (again, said, _) = read_then_status(&w);
+            assert_eq!((again, said), (Some(3), reason.into()));
+        }
+        let out = w.cmd().args(["patients", "list", "--profile", "home"]).assert().code(3);
+        let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        let by_itself = said.contains("not sent again by itself");
+        assert_eq!(by_itself, why != "outcome_unknown", "{said}");
+        assert_eq!(w.mock.sign_ins(), 2, "the sign-in and one try: {why}");
+
+        // A person has it sent once more: not without being asked, and the record
+        // stays while nothing judges the password.
+        fault(&w, Some(Fault::ServerError));
+        let retry = |force: &[&str]| {
+            let mut c = w.cmd();
+            c.args(["auth", "retry", "--profile", "home"]).args(force);
+            c.assert()
+        };
+        retry(&[]).code(6);
+        assert_eq!(w.mock.sign_ins(), 2);
+        retry(&["--force"]).code(5);
+        assert_eq!(w.mock.sign_ins(), 3);
+        let (stopped, said, after) = read_then_status(&w);
+        assert_eq!((stopped, said), (Some(3), reason.into()));
+        assert_eq!(after["password_block"], status["password_block"]);
+        assert_eq!(w.mock.sign_ins(), 3);
+
+        fault(&w, None);
+        let refreshes = w.mock.refreshes();
+        retry(&["--force"]).success();
+        assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (refreshes, 4));
+        let (after, _, status) = read_then_status(&w);
+        assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
+        // Nothing is left to retry, and nothing is sent.
+        let again = retry(&["--force", "--json"]).success();
+        let again: Value = serde_json::from_slice(&again.get_output().stdout).unwrap();
+        assert_eq!((&again["signed_in"], &again["sent"]), (&true.into(), &false.into()));
+        assert_eq!(w.mock.sign_ins(), 4);
+    }
+
+    let w = World::signed_in();
+    w.mock.revoke_refresh();
+    fault(&w, Some(Fault::ServerError));
+    for sign_ins in [2, 3] {
+        let (code, _, status) = read_then_status(&w);
+        assert_eq!((code, &status["password_block"]), (Some(5), &Value::Null));
+        assert_eq!(w.mock.sign_ins(), sign_ins);
+    }
+}
+
+/// `auth login` reports what CBR answered with the same reasons.
+#[test]
+fn a_login_says_why_it_failed() {
+    for (f, reason) in [
+        (Fault::Wrong, "password_refused"),
+        (Fault::AttemptsExceeded, "account_locked"),
+        (Fault::Code, "password_needs_person"),
+    ] {
+        let w = World::new();
+        w.mock.state.lock().unwrap().fault = Some(f);
+        let args = ["auth", "login", "--profile", "home", "--username", EMAIL, "--stdin"];
+        let out = w.cmd().args(args).arg("--json").write_stdin(PASSWORD).assert().code(3);
+        let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!(v["error"]["reason"], reason, "{v}");
+        assert!(v["error"]["remedy"].is_string(), "{v}");
+    }
+}
+
+/// The run that a code or a refusal stops says what to do, as the commands it
+/// stops do.
+#[test]
+fn what_to_do_is_named_at_once() {
+    for f in [Fault::Wrong, Fault::Code] {
+        let w = World::signed_in();
+        w.mock.revoke_refresh();
+        w.mock.state.lock().unwrap().fault = Some(f);
+        let remedy = || {
+            let args = ["patients", "list", "--json", "--profile", "home"];
+            let out = w.cmd().args(args).assert().code(3);
+            let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+            v["error"]["remedy"].as_str().unwrap().to_string()
+        };
+        let first = remedy();
+        assert!(first.contains("cordblood auth login --overwrite"), "{first}");
+        assert_eq!(first.contains("a code each time"), f == Fault::Code, "{first}");
+        assert_eq!(remedy(), first);
+        assert_eq!(w.mock.sign_ins(), 2);
+    }
+}
+
+fn www2_sign_ins(w: &World) -> usize {
+    let all = w.mock.requests();
+    all.iter().filter(|r| r.contains("AuthenticateOnly")).count()
+}
+
+/// `documents download --all`: its exit code and what it printed.
+fn download_all(w: &World) -> (Option<i32>, Value) {
+    let mut c = w.cmd();
+    c.args(["documents", "download", "--all", "--profile", "home", "--json", "-o"]);
+    let out = c.arg(tmp()).output().unwrap();
+    (
+        out.status.code(),
+        serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
+    )
+}
+
+/// The second sign-in, for a certificate, sends the same password and has a
+/// record of its own: one that does not say whether it was right is not sent
+/// again for the next certificate, nor by the next command. Only the
+/// certificates are skipped for it, and CBR's own sign-in goes on.
+#[test]
+fn a_certificates_sign_in_stops_certificates_only() {
+    let w = World::signed_in();
+    w.mock.state.lock().unwrap().www2_status = Some(401);
+    for (n, code) in [(1, "credential_refused"), (1, "password_outcome_unknown")] {
+        let (exit, batch) = download_all(&w);
+        assert_eq!((exit, &batch["count"]), (Some(0), &3.into()), "{batch}");
+        let skipped = batch["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2, "{batch}");
+        assert!(skipped.iter().all(|s| s["code"] == code), "{batch}");
+        assert!(
+            batch.to_string().contains("cordblood auth retry --profile home"),
+            "{batch}"
+        );
+        assert_eq!(www2_sign_ins(&w), n);
+    }
+    let child = w.patients()[1]["id"].as_str().unwrap().to_string();
+    let stream = w.stream(&child);
+    let trailer = stream.last().unwrap();
+    assert_eq!(trailer["complete"], true, "{trailer}");
+    assert!(trailer.to_string().contains("cordblood auth retry"), "{trailer}");
+    // A person reads on stderr what is missing and why; `-q` leaves it out.
+    let text = |args: &[&str]| {
+        let mut c = w.cmd();
+        let out = c
+            .args(args)
+            .args(["--profile", "home"])
+            .current_dir(tmp())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let all = text(&["documents", "download", "--all"]);
+    assert_eq!(all.matches("skipped ").count(), 2, "{all}");
+    for said in [all, text(&["records", "export", "--ndjson", "--patient", &child])] {
+        assert!(
+            said.contains("skipped ") && said.contains("cordblood auth retry"),
+            "{said}"
+        );
+    }
+    assert_eq!(text(&["-q", "documents", "download", "--all"]), "");
+    let id = w.json(&["documents", "list"])["items"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let one = ["documents", "download", &id, "--profile", "home", "-o", "-"];
+    w.cmd().args(one).assert().code(3);
+    assert_eq!(www2_sign_ins(&w), 1);
+
+    // CBR's own sign-in does not ask that record.
+    w.mock.revoke_refresh();
+    let (reads, _, status) = read_then_status(&w);
+    assert_eq!((reads, w.mock.sign_ins()), (Some(0), 2));
+    assert_eq!(status["password_block"], Value::Null, "{status}");
+    assert_eq!(status["certificate_block"]["reason"], "password_outcome_unknown");
+    assert_eq!(
+        (&status["authenticated"], &status["renews_itself"]),
+        (&true.into(), &true.into())
+    );
+
+    // A person has it sent there once more.
+    w.mock.state.lock().unwrap().www2_status = None;
+    let retry = ["-q", "auth", "retry", "--force", "--profile", "home"];
+    w.cmd().args(retry).assert().success();
+    assert_eq!((www2_sign_ins(&w), w.mock.sign_ins()), (2, 2));
+    assert_eq!(read_then_status(&w).2["certificate_block"], Value::Null);
+    assert_eq!(download_all(&w).1["count"], 5);
+}
+
+/// CBR's record stops the certificate's sign-in too. `auth login --overwrite`
+/// clears both.
+#[test]
+fn a_password_cbr_refused_is_not_sent_to_www2() {
+    let w = World::signed_in();
+    w.mock.state.lock().unwrap().www2_status = Some(401);
+    assert_eq!(download_all(&w).0, Some(0));
+    w.mock.revoke_refresh();
+    w.mock.state.lock().unwrap().fault = Some(Fault::Wrong);
+    let status = read_then_status(&w).2;
+    assert_eq!(status["password_block"]["reason"], "password_refused");
+    assert_eq!(status["certificate_block"]["reason"], "password_outcome_unknown");
+    assert_eq!(status["renews_itself"], false, "{status}");
+
+    w.mock.state.lock().unwrap().fault = None;
+    // `auth retry` tries CBR's first, and says that the certificates wait.
+    let retry = || {
+        let args = ["auth", "retry", "--force", "--json", "--profile", "home"];
+        let out = w.cmd().args(args).assert().success();
+        let v: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        assert_eq!((&v["schema"], &v["sent"]), (&"auth-retry/v1".into(), &true.into()));
+        let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+        let tried = v["sign_in"].as_str().unwrap().to_string();
+        assert_eq!(
+            said.contains("certificates are still skipped"),
+            tried == "cbr",
+            "{said}"
+        );
+        (tried, v["certificates_blocked"].clone())
+    };
+    assert_eq!(retry(), ("cbr".into(), true.into()));
+    w.mock.state.lock().unwrap().www2_status = None;
+    assert_eq!(retry(), ("certificates".into(), false.into()));
+
+    w.mock.state.lock().unwrap().www2_status = Some(401);
+    assert_eq!(download_all(&w).0, Some(0));
+    w.mock.revoke_refresh();
+    w.mock.state.lock().unwrap().fault = Some(Fault::Wrong);
+    assert_eq!(read_then_status(&w).0, Some(3));
+    w.mock.state.lock().unwrap().fault = None;
+    let login = ["-q", "auth", "login", "--overwrite", "--profile", "home", "--username"];
+    let mut c = w.cmd();
+    c.args(login).args([EMAIL, "--stdin"]).write_stdin(PASSWORD);
+    c.assert().success();
+    let status = read_then_status(&w).2;
+    assert_eq!(
+        (&status["password_block"], &status["certificate_block"]),
+        (&Value::Null, &Value::Null)
+    );
+}
+
+/// The profile is signed in as another account, or signed out, before the
+/// certificate's sign-in: that is the run's, not the certificate's, so the run
+/// stops with nothing sent.
+#[test]
+fn a_run_that_lost_its_sign_in_does_not_skip_certificates() {
+    let w = World::signed_in();
+    let child = w.patients()[1]["id"].as_str().unwrap().to_string();
+    let export = ["records", "export", "--ndjson", "--patient", &child];
+    // Each with the last request before the certificate's sign-in.
+    for (args, last) in [
+        (&export[..], "/api/asset"),
+        (&["documents", "download", "--all"], "/billing/rest/2.0/query"),
+    ] {
+        for (other_account, reason) in [(true, "account_mismatch"), (false, "no_credential")] {
+            let w = World::signed_in();
+            let mut other = w.cmd();
+            if other_account {
+                let login = ["auth", "login", "--overwrite", "--profile", "home", "--username"];
+                other.args(login).args([OTHER_EMAIL, "--stdin"]).write_stdin(PASSWORD);
+            } else {
+                other.args(["auth", "logout", "--profile", "home"]);
+            }
+            let (tell, code) = std::sync::mpsc::channel();
+            let state = w.mock.state.clone();
+            w.mock.on_request(last, move || {
+                let token = state.lock().unwrap().id_token.clone();
+                tell.send(other.output().unwrap().status.code()).unwrap();
+                // This run's own token still reads.
+                state.lock().unwrap().id_token = token;
+            });
+            let mut c = w.cmd();
+            c.args(args).args(["--profile", "home"]).current_dir(tmp());
+            if args != export {
+                c.arg("--json");
+            }
+            let out = c.assert().code(3);
+            assert_eq!(code.recv().unwrap(), Some(0));
+            let said = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+            if args == export {
+                let trailer: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+                assert_eq!(trailer["complete"], false, "{trailer}");
+            } else {
+                assert!(said.contains(reason), "{said}");
+            }
+            assert_eq!(www2_sign_ins(&w), 0);
+        }
+    }
+}
+
+/// What `www2` answers: a rate limit, a server error and the block at its edge
+/// judged nothing, so the next command sends the password again. Any other
+/// status may have.
+#[test]
+fn an_answer_www2_does_not_explain_counts() {
+    for (status, sent) in [(429, 2), (503, 2), (403, 2), (400, 1), (404, 1), (302, 1)] {
+        let w = World::signed_in();
+        w.mock.state.lock().unwrap().www2_status = Some(status);
+        for _ in 0..2 {
+            let (exit, batch) = download_all(&w);
+            assert_eq!((exit, &batch["count"]), (Some(0), &3.into()), "{status}");
+            // Another password lifts no block at the edge.
+            assert!(status != 403 || !batch.to_string().contains("auth login"), "{batch}");
+        }
+        assert_eq!(www2_sign_ins(&w), sent, "{status}");
+    }
+}
+
+/// The token ends while an account is being read, and nothing renews it: the
+/// bills' stream ends incomplete and `documents download --all` fails, each
+/// after one try.
+#[test]
+fn a_renewal_that_fails_ends_a_download_and_an_export() {
+    let w = World::signed_in();
+    let holder = w.patients()[0]["id"].as_str().unwrap().to_string();
+    let export = ["records", "export", "--ndjson", "--patient", &holder];
+    for args in [&export[..], &["documents", "download", "--all"]] {
+        let w = World::signed_in();
+        let state = w.mock.state.clone();
+        w.mock.on_request("payment-history", move || {
+            let mut s = state.lock().unwrap();
+            (s.id_token, s.refresh_token) = ("expired".into(), "revoked".into());
+            s.fault = Some(Fault::ServerError);
+        });
+        let mut c = w.cmd();
+        c.args(args).args(["--profile", "home", "-q"]).current_dir(tmp());
+        let out = c.assert().code(5);
+        if args == export {
+            let said = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+            let trailer: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+            assert_eq!(trailer["complete"], false, "{trailer}");
+        }
+        assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (1, 2));
+        assert_eq!(www2_sign_ins(&w), 0);
+    }
+}
+
+/// `auth retry` for a certificate, while CBR's own token still reads: that
+/// token stays, whatever comes of the try.
+#[test]
+fn a_retry_that_fails_leaves_the_token_that_reads() {
+    let w = World::signed_in();
+    let www2 = |status| w.mock.state.lock().unwrap().www2_status = Some(status);
+    www2(401);
+    download_all(&w);
+    www2(503);
+    let retry = ["-q", "auth", "retry", "--force", "--profile", "home"];
+    w.cmd().args(retry).assert().code(5);
+    let (reads, _, status) = read_then_status(&w);
+    assert_eq!((reads, w.mock.refreshes(), w.mock.sign_ins()), (Some(0), 0, 1));
+    assert_eq!(status["certificate_block"]["reason"], "password_outcome_unknown");
+}
+
+/// `auth retry` whose sign-in could not be stored is an error: the record is
+/// still there and stops the next command.
+#[test]
+fn a_retry_that_cannot_be_stored_did_not_work() {
+    let w = World::signed_in();
+    w.mock.revoke_refresh();
+    let fault = |f: Option<Fault>| w.mock.state.lock().unwrap().fault = f;
+    fault(Some(Fault::Wrong));
+    assert_eq!(read_then_status(&w).0, Some(3));
+    fault(None);
+    let config = w.config.join("cordblood/config.json");
+    let kept = std::fs::read(&config).unwrap();
+    let broken = config.clone();
+    w.mock
+        .on_request("/cognito/", move || std::fs::write(&broken, "not a config").unwrap());
+    let retry = ["-q", "auth", "retry", "--force", "--profile", "home"];
+    let out = w.cmd().args(retry).assert().failure();
+    let said = String::from_utf8_lossy(&out.get_output().stderr).to_string();
+    assert!(said.contains("could not be stored"), "{said}");
+    std::fs::write(&config, kept).unwrap();
+    assert_eq!(read_then_status(&w).0, Some(3));
+}
+
+/// Another run renews while this one waits for its answer: this one goes on with
+/// the token that run stored, and the newer one stays in the vault.
+#[test]
+fn two_runs_renew_once() {
+    let w = World::signed_in();
+    let read = || {
+        let mut c = w.cmd();
+        c.args(["patients", "list", "--profile", "home"]);
+        c
+    };
+    for (end, sign_ins) in [(Mock::expire_token as fn(&Mock), 1), (Mock::revoke_refresh, 2)] {
+        end(&w.mock);
+        let before = w.mock.refreshes();
+        let mut other = read();
+        let (tell, code) = std::sync::mpsc::channel();
+        w.mock
+            .meanwhile(move || tell.send(other.output().unwrap().status.code()).unwrap());
+        read().assert().success();
+        assert_eq!(code.recv().unwrap(), Some(0));
+        assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (before + 1, sign_ins));
+        read().assert().success();
+        assert_eq!(w.mock.refreshes(), before + 1, "the stored token is the live one");
     }
 }
 

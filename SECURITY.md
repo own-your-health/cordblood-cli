@@ -15,11 +15,15 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   are followed by hand, on the billing host alone.
 - The password is sent as an SRP proof, never in the clear, except to
   `www2.cordblood.com`'s `User/AuthenticateOnly`. The portal sends it there
-  too, over HTTPS, and cordblood does so only when it reads a certificate.
+  too, over HTTPS. cordblood does so only when it reads a certificate, or when
+  `auth retry` sends the password there again after a certificate's sign-in did
+  not work.
 - It sends the requests CBR's own portal sends. `cordblood api` is held to
   GET, under the client API's root, and checked before anything is sent.
 - It stores one vault entry per profile, named by its storage name: the email, the password, the
-  refresh token, the ID token with its expiry, and two times. The vault
+  refresh token, the ID token with its expiry, and two times. Beside them is what
+  came of the last try of the password at CBR, and at `www2`, when it did not sign in: why, when, and a
+  random id of that password, neither the password nor a hash of it. The vault
   (`pk_cli_auth::vault`) is encrypted owner-only files under
   `~/.config/cordblood/vault/`, with one key in the keychain (service
   `piekstra.cordblood`, account `vault-key`).
@@ -29,8 +33,12 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
 - The config file (`0600`) holds the profile names and their storage names: no secret, no email,
   no record.
 - Every write and removal of a sign-in holds one lock,
-  `~/.config/cordblood/token-refresh.lock`. A command stores a renewed sign-in only
-  over the one it started with.
+  `~/.config/cordblood/token-refresh.lock`. A renewal reads the stored sign-in
+  again under it, and one for another account is refused with nothing sent.
+- The stored password is not sent again by itself once CBR refuses it, says that
+  there were too many tries or asks for a code, and after a try with no readable
+  answer only once more, 15 minutes later. Other failures (a rate limit, a 5xx, no
+  connection) do not judge the password, and a later command sends it again.
 - `auth logout` and `profiles remove` remove what they name and need no vault
   key. With the keychain out of reach both stop with nothing removed. `auth
   reset` removes every sign-in and the vault key, for every `--config`, since

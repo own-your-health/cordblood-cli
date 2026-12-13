@@ -3,16 +3,18 @@
 //! token by itself (the refresh token first, the password once if that is
 //! refused).
 
+use std::cell::Cell;
 use std::io::Write;
+use std::time::Duration;
 
 use pk_cli_auth::profile::store_signin;
 use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_config::profile::command::DropEntry;
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
-use pk_cli_config::profile::{Profiles, StoredProfile};
+use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
-use pk_cli_core::{output, CliError, Reason};
+use pk_cli_core::{confirm, output, CliError, Reason};
 use pk_cli_secrets::{OnePassword, Secret};
 use serde_json::json;
 
@@ -20,6 +22,8 @@ use crate::app::configured;
 use crate::cli::{LoginCmd, BIN};
 use crate::cognito::{self, Tokens};
 use crate::http::{Answer, Client, Endpoints, Request};
+use crate::password_guard::{send_password, PasswordBlock, PasswordGuard, Sender, Unsigned, Why};
+use crate::reauth::RunRenewal;
 use crate::session::{Login, LoginStore, Seen};
 
 /// The client portal's key for `www2.cordblood.com/api`: public, sent by the
@@ -84,7 +88,8 @@ fn login_in(
     }
     let endpoints = Endpoints::current()?;
     let http = Client::new()?;
-    let tokens = cognito::sign_in(&http, &endpoints.cognito, &username, &password)?;
+    let tokens =
+        cognito::sign_in(&http, &endpoints.cognito, &username, &password).map_err(|unsigned| unsigned.error)?;
     let now = crate::time::now_rfc3339();
     let mut login = Login {
         username,
@@ -94,6 +99,8 @@ fn login_in(
         id_expires_at: None,
         signed_in_at: Some(now.clone()),
         used_at: Some(now),
+        guard: PasswordGuard::for_new_password()?,
+        www2_guard: PasswordGuard::for_new_password()?,
     };
     keep(&mut login, tokens);
     store_signin(&store.lock, load, signed_in, |_| store.put(signed_in, &login))?;
@@ -113,6 +120,65 @@ fn keep(login: &mut Login, t: Tokens) {
     if let Some(r) = t.refresh_token {
         login.refresh_token = Some(r);
     }
+}
+
+/// The command that stores a password again.
+fn sign_in_again(profile: &ProfileName) -> String {
+    format!("{BIN} auth login --overwrite --profile {profile} --username <EMAIL> --stdin")
+}
+
+/// What a person can do about `block`.
+fn way_on(profile: &ProfileName, block: &PasswordBlock) -> String {
+    let new = sign_in_again(profile);
+    let retry = format!("{BIN} auth retry --profile {profile}");
+    match (block.why, &block.again_at) {
+        (_, Some(at)) => format!("a command after {at} sends it once more, and {retry} now"),
+        (Why::Refused, None) => format!("with the account's current password, {new}"),
+        (Why::Locked, None) => format!(
+            "the account may be locked: wait, or reset the password at clients.cordblood.com; then {new}, or with the \
+             same password {retry}"
+        ),
+        // A code at every sign-in: each try would send another one.
+        (Why::NeedsPerson, None) => format!(
+            "sign in at clients.cordblood.com and finish what it asks. Once it asks for nothing more, {retry}, or with \
+             another password, {new}. If it asks for a code each time, turn that off there first, or read the account \
+             there"
+        ),
+        (Why::OutcomeUnknown, None) => format!("{retry} sends it once more; with another password, {new}"),
+    }
+}
+
+/// An earlier run's try of the stored password stops this one. Nothing is sent.
+fn blocked(profile: &ProfileName, block: &PasswordBlock) -> CliError {
+    CliError::Auth(format!(
+        "the password stored for profile `{profile}` was sent on {}, and CBR {}; it is not sent \
+         again {}, since failed sign-ins can lock the account",
+        block.at,
+        block.why.said(),
+        until(block)
+    ))
+    .because(block.why.reason())
+    .with_remedy(way_on(profile, block))
+}
+
+fn until(block: &PasswordBlock) -> String {
+    match &block.again_at {
+        Some(at) => format!("before {at}"),
+        None => "by itself".into(),
+    }
+}
+
+/// [`blocked`] by the certificate's sign-in, which stops that alone.
+fn www2_blocked(profile: &ProfileName, block: &PasswordBlock) -> CliError {
+    CliError::Auth(format!(
+        "the password stored for profile `{profile}` was sent to www2.cordblood.com for a certificate on {}, and it \
+         {}; it is not sent there again {}. Everything but the certificates is read as before",
+        block.at,
+        block.why.said(),
+        until(block)
+    ))
+    .because(block.why.reason())
+    .with_remedy(way_on(profile, block))
 }
 
 // ---------------------------------------------------------------- status
@@ -137,6 +203,15 @@ fn held_by(
     })
 }
 
+/// `password_block` in `auth-status/v1`, as cli-common v0.57.0 prints it.
+fn block_json(b: &PasswordBlock) -> serde_json::Value {
+    let mut v = json!({ "reason": b.why.reason().slug(), "at": b.at });
+    if let Some(at) = &b.again_at {
+        v["again_at"] = json!(at);
+    }
+    v
+}
+
 /// `auth status`: local facts only, no request.
 pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result<(), CliError> {
     let profile = stored_profile.name();
@@ -145,7 +220,15 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         false => Box::new(std::io::stderr()),
     };
     let (stored, login) = held_by(&LoginStore::open()?, stored_profile, &mut *say)?;
-    let mut status = AuthStatus::new(true, login.is_some(), AuthMethod::Password);
+    let now = crate::time::now();
+    let record = login.as_ref().and_then(|l| l.guard.record().cloned());
+    let www2 = login.as_ref().and_then(|l| l.www2_guard.record().cloned());
+    let stopped = login.as_ref().is_some_and(|l| l.guard.blocked(now).is_some());
+    let token_valid = login.as_ref().is_some_and(fresh);
+    // The refresh token needs no password; a refused one is not kept.
+    let renews = login.as_ref().is_some_and(|l| !stopped || l.refresh_token.is_some());
+    let usable = renews || token_valid;
+    let mut status = AuthStatus::new(true, usable, AuthMethod::Password);
     status.account = Some(profile.to_string());
     status.credential_in_keychain = Some(stored);
     let signed_in_at = login.as_ref().and_then(|l| l.signed_in_at.clone());
@@ -156,7 +239,13 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         v["signed_in_at"] = json!(signed_in_at);
         v["used_at"] = json!(used_at);
         v["token_expires_at"] = json!(token_expires_at);
-        v["renews_itself"] = json!(login.is_some());
+        v["renews_itself"] = json!(renews);
+        if let Some(b) = &record {
+            v["password_block"] = block_json(b);
+        }
+        if let Some(b) = &www2 {
+            v["certificate_block"] = block_json(b);
+        }
         output::json(&v);
     } else {
         status.render();
@@ -169,9 +258,94 @@ pub fn status(stored_profile: &StoredProfile, json: bool, quiet: bool) -> Result
         if let Some(at) = &token_expires_at {
             println!("Token until:   {at}");
         }
-        if login.is_some() {
+        if let Some(b) = &record {
+            println!("Password:      sent on {}; CBR {}", b.at, b.why.said());
+            println!("               {}", way_on(profile, b));
+        } else if login.is_some() {
             println!("Renewal:       renews the token, or signs in again with the stored password");
         }
+        if let Some(b) = &www2 {
+            println!("Certificates:  {}", www2_blocked(profile, b).message());
+            println!("               {}", way_on(profile, b));
+        }
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- retry
+
+/// `auth retry`: a person confirmed that the stored password is sent once more,
+/// after a try that stopped the runs. Whatever comes of it is on record again.
+pub fn retry(
+    config: ConfigStore,
+    profile: &StoredProfile,
+    common: &pk_cli_core::CommonArgs,
+    force: bool,
+) -> Result<(), CliError> {
+    let what = "send the stored password once more";
+    confirm::require_confirmable(force, common.interactive(), what)?;
+    let mut reader = Reader::open(config, profile, common.quiet)?;
+    // CBR's own sign-in first: its record stops the certificate's as well.
+    let own = reader.login.guard.record().cloned();
+    let www2 = reader.login.www2_guard.record().cloned();
+    let (Some(block), certificates) = (own.clone().or(www2), own.is_none()) else {
+        // `signed_in` says that a sign-in is stored, as `auth status` does. Nobody
+        // asked whether its password is right: `sent`.
+        if common.json {
+            output::json(
+                &json!({ "schema": "auth-retry/v1", "signed_in": true, "sent": false, "certificates_blocked": false }),
+            );
+        } else if !common.quiet {
+            eprintln!(
+                "nothing to retry: no failed try holds back the password stored for profile `{}`",
+                profile.name()
+            );
+        }
+        return Ok(());
+    };
+    let question = match certificates {
+        false => format!(
+            "The password was sent on {} and CBR {}. Send it once more? A failed sign-in counts toward the \
+             account's lock",
+            block.at,
+            block.why.said()
+        ),
+        true => format!(
+            "The password was sent to www2.cordblood.com for a certificate on {}, and it {}. Send it there once \
+             more? A failed sign-in can count toward the account's lock",
+            block.at,
+            block.why.said()
+        ),
+    };
+    confirm::confirm(force, &question)?;
+    match certificates {
+        false => reader.renew(Sender::Person(&block))?,
+        true => drop(reader.new_user_token(Sender::Person(&block))?),
+    }
+    let still = reader.login.www2_guard.blocked(crate::time::now()).is_some();
+    if common.json {
+        // `auth-retry/v1`, and two fields of cordblood's own.
+        output::json(&json!({
+            "schema": "auth-retry/v1",
+            "signed_in": true, "sent": true,
+            "sign_in": if certificates { "certificates" } else { "cbr" },
+            "certificates_blocked": still,
+        }));
+    } else if !common.quiet {
+        eprintln!(
+            "{}",
+            match certificates {
+                false => "signed in; commands sign in by themselves again",
+                true => "www2.cordblood.com took the password; certificates are read again",
+            }
+        );
+    }
+    if still && !common.quiet {
+        eprintln!(
+            "certificates are still skipped: `{BIN} auth retry --profile {}` sends the password to \
+             www2.cordblood.com once more",
+            profile.name()
+        );
     }
     Ok(())
 }
@@ -281,7 +455,12 @@ pub struct Reader {
     /// Whether this run signed in with the password already: a second time
     /// in one run is an error, not another attempt.
     signed_in: bool,
+    renewal: RunRenewal,
     user_token: Option<Secret>,
+    /// The `www2` sign-ins of this run, one per certificate until one fails.
+    user_tokens: RunRenewal,
+    /// Whether the failed one of those is about `www2` alone.
+    www2_failed: bool,
     /// For `transaction_id`: distinct within a run.
     sequence: u32,
 }
@@ -321,7 +500,17 @@ impl Reader {
     /// `config` says, when a change of the sign-in is kept, whether the profile
     /// is still there.
     pub fn open(config: ConfigStore, profile: &StoredProfile, quiet: bool) -> Result<Reader, CliError> {
-        let store = LoginStore::open()?;
+        Reader::over(LoginStore::open()?, Endpoints::current()?, config, profile, quiet)
+    }
+
+    /// [`open`](Self::open) with the sign-ins of `store`, at `endpoints`: a test's.
+    fn over(
+        store: LoginStore,
+        endpoints: Endpoints,
+        config: ConfigStore,
+        profile: &StoredProfile,
+        quiet: bool,
+    ) -> Result<Reader, CliError> {
         let login = store.load(profile)?;
         Ok(Reader {
             store,
@@ -334,10 +523,13 @@ impl Reader {
             },
             login,
             http: Client::new()?,
-            endpoints: Endpoints::current()?,
+            endpoints,
             quiet,
             signed_in: false,
+            renewal: RunRenewal::default(),
             user_token: None,
+            user_tokens: RunRenewal::default(),
+            www2_failed: false,
             sequence: 0,
         })
     }
@@ -352,78 +544,114 @@ impl Reader {
         u32::from(self.signed_in)
     }
 
-    fn fresh(&self) -> bool {
-        self.login.id_token.is_some()
-            && self
-                .login
-                .id_expires_at
-                .is_some_and(|at| at > crate::time::now() + RENEW_BEFORE)
-    }
-
-    /// A current ID token: the stored one, a renewed one, or one from a new
-    /// sign-in with the stored password.
-    fn id_token(&mut self, force_renew: bool) -> Result<Secret, CliError> {
-        if !force_renew && self.fresh() {
-            return Ok(copy(self.login.id_token.as_ref().expect("fresh means present")));
+    /// A current ID token: the stored one, one another run stored meanwhile, or a
+    /// new one ([`Reader::renew`]).
+    fn id_token(&mut self, refused: bool) -> Result<Secret, CliError> {
+        if refused || !fresh(&self.login) {
+            self.renew(Sender::Run)?;
         }
-        let renewed = match self.login.refresh_token.as_ref().map(copy) {
-            Some(r) => match cognito::refresh(&self.http, &self.endpoints.cognito, &r) {
-                Ok(t) => Some(t),
-                Err(e) if e.is_auth() => None,
-                Err(e) => return Err(e),
-            },
-            None => None,
-        };
-        let tokens = match renewed {
-            Some(t) => t,
-            None => self.sign_in_again()?,
-        };
-        keep(&mut self.login, tokens);
-        self.save();
-        Ok(copy(self.login.id_token.as_ref().expect("just kept")))
+        Ok(copy(self.login.id_token.as_ref().expect("renew leaves a token")))
     }
 
-    fn sign_in_again(&mut self) -> Result<Tokens, CliError> {
+    /// The stored sign-in with a usable token, under the lock
+    /// ([`LoginStore::renew`]): as another run renewed it meanwhile, or renewed
+    /// here with the refresh token, or with the password as it is stored now,
+    /// unless an earlier try of it stops this one.
+    /// With [`Sender::Person`] the password is sent, whatever the refresh token
+    /// would give. A failure is the run's one ([`RunRenewal`]).
+    fn renew(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
+        let renewal = std::mem::take(&mut self.renewal);
+        let done = renewal.renew(|| self.renew_now(sender));
+        self.renewal = renewal;
+        done
+    }
+
+    fn renew_now(&mut self, sender: Sender<'_>) -> Result<(), CliError> {
         if self.signed_in {
             return Err(CliError::Auth("CBR refused a token it issued in this run".into()));
         }
-        if !self.quiet {
-            eprintln!("the stored token has ended; signing in again");
-        }
+        let (http, base, quiet) = (&self.http, &self.endpoints.cognito, self.quiet);
+        let profile = self.profile.name();
+        let mine = held_token(&self.login);
         // Marked before the attempt: a failed sign-in counts toward the
         // account's lock.
-        self.signed_in = true;
-        let t = cognito::sign_in(
-            &self.http,
-            &self.endpoints.cognito,
+        let asked = Cell::new(false);
+        let renewed = self.store.renew(
+            || configured(&self.config),
+            &self.profile,
             &self.login.username,
-            &self.login.password,
-        )
-        .map_err(|e| {
-            if e.is_auth() {
-                e.with_remedy(format!(
-                    "{BIN} auth login --profile {} --overwrite with the account's current password",
-                    self.profile.name()
-                ))
-            } else {
-                e
-            }
-        })?;
-        self.login.signed_in_at = Some(crate::time::now_rfc3339());
-        Ok(t)
+            |stored| match sender {
+                Sender::Run => held_token(stored) == mine || !fresh(stored),
+                // `send_password` compares what is there with what was confirmed.
+                Sender::Person(_) => true,
+            },
+            |stored, save| {
+                http.within(RENEWAL_LIMIT, || {
+                    let refresh = stored.refresh_token.as_ref().map(copy);
+                    if let Some(refresh) = refresh.filter(|_| sender == Sender::Run) {
+                        match cognito::refresh(http, base, &refresh) {
+                            Ok(t) => {
+                                keep(stored, t);
+                                return Ok(());
+                            }
+                            Err(e) if e.is_auth() => {
+                                // Over for sure: `auth status` must not count on them.
+                                (stored.refresh_token, stored.id_token) = (None, None);
+                                if stored.guard.blocked(crate::time::now()).is_some() {
+                                    // Nothing below stores that then.
+                                    let _ = save(stored);
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    if sender == Sender::Run {
+                        // Over for sure: `auth status` must not call it valid.
+                        stored.id_token = None;
+                    }
+                    let t = send_stored(stored, profile, Site::Cbr, sender, save, |l| {
+                        asked.set(true);
+                        if !quiet {
+                            eprintln!("the stored token has ended; signing in again");
+                        }
+                        cognito::sign_in(http, base, &l.username, &l.password)
+                    })?;
+                    stored.signed_in_at = Some(crate::time::now_rfc3339());
+                    keep(stored, t);
+                    Ok(())
+                })
+            },
+        );
+        self.signed_in |= asked.get();
+        let (login, unstored) = renewed?;
+        self.take(sender, login, unstored)
     }
 
-    /// Keep the sign-in as it is now, with the time of the read, unless another
-    /// sign-in replaced it or the profile was removed meanwhile.
-    fn save(&mut self) {
-        self.login.used_at = Some(crate::time::now_rfc3339());
-        let load = || configured(&self.config);
-        let wrote = self
-            .write_backs
-            .run(|| self.store.put_back(load, &self.profile, &self.seen, &self.login));
-        if wrote {
-            self.seen = self.login.seen();
+    /// Go on with the sign-in as it is stored now.
+    fn take(&mut self, sender: Sender<'_>, login: Login, unstored: Option<CliError>) -> Result<(), CliError> {
+        self.seen = login.seen();
+        self.login = login;
+        match (sender, unstored) {
+            (Sender::Run, Some(e)) => drop(self.write_backs.run(|| Err(e))),
+            // The record is still there, and stops the next command.
+            (Sender::Person(_), Some(e)) => {
+                return Err(e.with_note("the password signed in, but that could not be stored, so commands still stop"))
+            }
+            (_, None) => {}
         }
+        Ok(())
+    }
+
+    /// Keep the time of the read, and nothing else: the stored tokens can be
+    /// another run's, newer than these. Not over another sign-in, and not for a
+    /// profile that was removed meanwhile.
+    fn save(&mut self) {
+        let load = || configured(&self.config);
+        self.write_backs.run(|| {
+            self.store.put_back(load, &self.profile, &self.seen, |stored| {
+                stored.used_at = Some(crate::time::now_rfc3339());
+            })
+        });
     }
 
     /// `transaction_id`: the portal's form, the time to the hundredth of a
@@ -477,37 +705,190 @@ impl Reader {
     /// The `www2` user token: a sign-in with the email and password at
     /// `User/AuthenticateOnly`, once per run, as the portal makes after its
     /// own sign-in.
-    pub fn user_token(&mut self) -> Result<Secret, CliError> {
+    ///
+    /// The inner error is the certificate's: the password is held back, or `www2`
+    /// did not take it. The outer one ends the run, as a sign-in that is gone or is
+    /// another account's by now.
+    pub fn user_token(&mut self) -> Result<Result<Secret, CliError>, CliError> {
         if let Some(t) = &self.user_token {
-            return Ok(copy(t));
+            return Ok(Ok(copy(t)));
         }
+        let renewal = std::mem::take(&mut self.user_tokens);
+        let done = renewal.renew(|| self.new_user_token(Sender::Run));
+        self.user_tokens = renewal;
+        match done {
+            Err(e) if !self.www2_failed => Err(e),
+            done => Ok(done),
+        }
+    }
+
+    /// The password is the stored one, so the lock is the same, and CBR's record
+    /// stops it too. What `www2` answers is on a record of its own.
+    fn new_user_token(&mut self, sender: Sender<'_>) -> Result<Secret, CliError> {
         let url = format!("{}/User/AuthenticateOnly", self.endpoints.www2);
-        let body = json!({ "email": self.login.username.expose(), "password": self.login.password.expose() });
-        let a = self.http.send(
-            Request::post(&url, "application/json", body.to_string())
-                .header("cwpapikey", WWW2_KEY)
-                .header("Origin", "https://clients.cordblood.com"),
-        )?;
-        if a.status == 401 || a.status == 403 {
-            return Err(
-                CliError::Auth(format!("www2.cordblood.com refused the sign-in ({})", a.status))
-                    .because(Reason::CredentialRefused),
-            );
-        }
-        if !a.ok() {
-            return Err(CliError::Upstream(format!(
-                "www2.cordblood.com answered {} to the sign-in",
-                a.status
-            )));
-        }
-        let v = a.json("www2.cordblood.com")?;
-        let token = v["token"].as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
-            CliError::Auth("www2.cordblood.com's sign-in answered no user token".into())
-                .because(Reason::CredentialRefused)
-        })?;
-        let t = Secret::new(token.to_string());
+        let (http, profile) = (&self.http, self.profile.name());
+        let (token, www2) = (Cell::new(None), Cell::new(false));
+        let renewed = self.store.renew(
+            || configured(&self.config),
+            &self.profile,
+            &self.login.username,
+            |_| true,
+            |stored, save| {
+                http.within(RENEWAL_LIMIT, || {
+                    let now = crate::time::now();
+                    www2.set(stored.guard.blocked(now).or(stored.www2_guard.blocked(now)).is_some());
+                    if let Some(b) = stored.guard.blocked(now) {
+                        let e = blocked(profile, b);
+                        return Err(match sender {
+                            Sender::Run => e,
+                            // `auth retry` asks for this one only while CBR has no
+                            // record: another command got it since.
+                            Sender::Person(_) => refused_meanwhile(e),
+                        });
+                    }
+                    let send = |l: &Login| {
+                        www2.set(true);
+                        user_token_of(http, &url, l)
+                    };
+                    token.set(Some(send_stored(stored, profile, Site::Www2, sender, save, send)?));
+                    Ok(())
+                })
+            },
+        );
+        self.www2_failed = www2.get();
+        let (login, unstored) = renewed?;
+        self.take(sender, login, unstored)?;
+        let t: Secret = token.into_inner().expect("set by the sign-in");
         self.user_token = Some(copy(&t));
         Ok(t)
+    }
+}
+
+/// How long a renewal's requests may take together. It holds the lock, which
+/// another run waits 75 seconds for.
+const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether the sign-in's ID token is good for a while yet.
+fn fresh(login: &Login) -> bool {
+    login.id_token.is_some()
+        && login
+            .id_expires_at
+            .is_some_and(|at| at > crate::time::now() + RENEW_BEFORE)
+}
+
+fn held_token(login: &Login) -> Option<String> {
+    login.id_token.as_ref().map(|t| t.expose().to_string())
+}
+
+/// What [`send_password`] says when another record is there than the one a person
+/// was asked about, for CBR's record under a retry of the certificates' sign-in.
+fn refused_meanwhile(now: CliError) -> CliError {
+    let e = CliError::Other(format!(
+        "another command tried the stored password since this was asked, so nothing was sent: {}",
+        now.message()
+    ))
+    .because(Reason::Provider("password_state_changed"));
+    match now.remedy() {
+        Some(remedy) => e.with_remedy(remedy),
+        None => e,
+    }
+}
+
+/// Where the stored password goes, each with a record of its own.
+#[derive(Clone, Copy, PartialEq)]
+enum Site {
+    Cbr,
+    Www2,
+}
+
+impl Site {
+    fn guard(self, login: &mut Login) -> &mut PasswordGuard {
+        match self {
+            Site::Cbr => &mut login.guard,
+            Site::Www2 => &mut login.www2_guard,
+        }
+    }
+}
+
+/// [`send_password`] with the password of `stored`.
+fn send_stored<T>(
+    stored: &mut Login,
+    profile: &ProfileName,
+    site: Site,
+    sender: Sender<'_>,
+    save: &dyn Fn(&Login) -> Result<(), CliError>,
+    send: impl FnOnce(&Login) -> Result<T, Unsigned>,
+) -> Result<T, CliError> {
+    let sent = Cell::new(false);
+    send_password(
+        stored,
+        |l| site.guard(l),
+        crate::time::now(),
+        sender,
+        save,
+        |b| match site {
+            Site::Cbr => blocked(profile, b),
+            Site::Www2 => www2_blocked(profile, b),
+        },
+        |l| {
+            sent.set(true);
+            send(l)
+        },
+    )
+    .map_err(|e| match site.guard(stored).record() {
+        // Nothing was sent: the error says itself what to do.
+        _ if !sent.get() => e,
+        // The first run it happened to says what to do too.
+        Some(b) if matches!(b.why, Why::Refused | Why::NeedsPerson) || e.remedy().is_none() => {
+            e.with_remedy(way_on(profile, b))
+        }
+        // A block at the edge is not lifted by another password.
+        None if e.is_auth() && e.remedy().is_none() && e.reason() != Some(Reason::Forbidden) => {
+            e.with_remedy(sign_in_again(profile))
+        }
+        _ => e,
+    })
+}
+
+/// The portal's second sign-in, at `www2` (docs/api.md, "The user token").
+fn user_token_of(http: &Client, url: &str, login: &Login) -> Result<Secret, Unsigned> {
+    let unknown = |e| Unsigned::because(Why::OutcomeUnknown, e);
+    let body = json!({ "email": login.username.expose(), "password": login.password.expose() });
+    let a = http
+        .try_send(
+            Request::post(url, "application/json", body.to_string())
+                .header("cwpapikey", WWW2_KEY)
+                .header("Origin", "https://clients.cordblood.com"),
+        )
+        .map_err(|(sent, e)| if sent { unknown(e) } else { Unsigned::untried(e) })?;
+    match a.status {
+        // The password or the portal's public key: it does not say which.
+        401 => Err(unknown(
+            CliError::Auth("www2.cordblood.com refused the sign-in (401)".into()).because(Reason::CredentialRefused),
+        )),
+        // A block at its edge: not the password.
+        403 => Err(Unsigned::untried(
+            CliError::Auth("www2.cordblood.com refused the sign-in (403)".into()).because(Reason::Forbidden),
+        )),
+        429 | 500.. => Err(Unsigned::untried(CliError::Upstream(format!(
+            "www2.cordblood.com answered {} to the sign-in",
+            a.status
+        )))),
+        // Any other status may say something of the password.
+        _ if !a.ok() => Err(unknown(CliError::Upstream(format!(
+            "www2.cordblood.com answered {} to the sign-in",
+            a.status
+        )))),
+        _ => {
+            let v = a.json("www2.cordblood.com").map_err(unknown)?;
+            let token = v["token"].as_str().filter(|t| !t.is_empty());
+            token.map(|t| Secret::new(t.to_string())).ok_or_else(|| {
+                unknown(
+                    CliError::Auth("www2.cordblood.com's sign-in answered no user token".into())
+                        .because(Reason::CredentialRefused),
+                )
+            })
+        }
     }
 }
 
@@ -581,6 +962,8 @@ mod tests {
             id_expires_at: None,
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
+            guard: Default::default(),
+            www2_guard: Default::default(),
         }
     }
 
@@ -788,5 +1171,56 @@ mod tests {
         let held = RefreshLock::at(lock.path()).hold(|| Ok([write(|| Ok(true)), write(|| Ok(true))]));
         assert_eq!(held.unwrap(), [(3, false, true); 2]);
         assert_eq!(write(|| Ok(true)), (3, false, true));
+    }
+
+    /// `auth retry` asked about the certificates' sign-in, and another command got
+    /// the password refused by CBR before the answer: that state is new, so it is
+    /// exit 1 with nothing sent. A run on the same record is exit 3.
+    #[test]
+    fn a_certificates_retry_stops_when_cbr_refused_meanwhile() {
+        let dir = temp_dir("meanwhile");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        std::fs::write(&config, r#"{"profiles":{"adult1":{}}}"#).unwrap();
+        let config = ConfigStore::new(BIN).with_override(Some(config)).with_lock_dir(&dir);
+        let keys = Arc::new(MemoryKeys::new());
+        let open = || LoginStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
+        let on_record = |why: &str| -> PasswordGuard {
+            let at = crate::time::now_rfc3339();
+            serde_json::from_value(json!({ "password_block": { "why": why, "at": at } })).unwrap()
+        };
+        let asked = Login {
+            www2_guard: on_record("outcome_unknown"),
+            ..dummy()
+        };
+        let profile = stored("adult1");
+        open().put(&profile, &asked).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        let endpoints = Endpoints {
+            cognito: at.clone(),
+            api: at.clone(),
+            www2: at.clone(),
+            billing: at,
+        };
+        let mut reader = Reader::over(open(), endpoints, config, &profile, true).unwrap();
+        let block = reader.login.www2_guard.record().cloned().unwrap();
+
+        let refused = Login {
+            guard: on_record("refused"),
+            www2_guard: on_record("outcome_unknown"),
+            ..dummy()
+        };
+        open().put(&profile, &refused).unwrap();
+        let e = reader.new_user_token(Sender::Person(&block)).map(drop).unwrap_err();
+        assert_eq!(e.exit_code(), 1, "{e}");
+        assert_eq!(e.reason(), Some(Reason::Provider("password_state_changed")), "{e}");
+        assert!(e.message().contains("refused"), "{e}");
+        assert!(e.remedy().unwrap().contains("auth login --overwrite"), "{e}");
+        let e = reader.new_user_token(Sender::Run).map(drop).unwrap_err();
+        assert_eq!((e.exit_code(), e.reason()), (3, Some(Why::Refused.reason())), "{e}");
+        assert!(listener.accept().is_err(), "something was sent");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

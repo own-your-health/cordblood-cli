@@ -99,7 +99,10 @@ pub fn run(cmd: &Command, reader: &mut Reader, json: bool, quiet: bool) -> Resul
             let account = cbr::account(reader)?;
             let mut live = Live::new(reader);
             if *all {
-                download_all(&account, &mut live, output.as_deref().unwrap_or(Path::new(".")), json)
+                {
+                    let dir = output.as_deref().unwrap_or(Path::new("."));
+                    download_all(&account, &mut live, dir, json, quiet)
+                }
             } else {
                 download_one(
                     &account,
@@ -154,7 +157,7 @@ impl Billing for Live<'_> {
 }
 
 impl Certificates for Live<'_> {
-    fn certificate(&mut self, c: &Child) -> Result<Vec<u8>, CliError> {
+    fn certificate(&mut self, c: &Child) -> Result<Result<Vec<u8>, CliError>, CliError> {
         cbr::certificate(self.reader, c)
     }
 }
@@ -296,6 +299,11 @@ fn export(reader: &mut Reader, args: &ExportArgs, json: bool, quiet: bool) -> Re
         }
         eprintln!("exported {}", counts.join(", "));
     }
+    if !quiet {
+        for s in &finished.trailer.skipped {
+            eprintln!("skipped {}: {}", s.id.as_deref().unwrap_or("a search"), s.reason);
+        }
+    }
     if !finished.trailer.complete {
         if let Some(e) = &finished.trailer.error {
             eprintln!("error: {} (the stream ends incomplete)", e.message);
@@ -369,10 +377,15 @@ pub fn listed(
     Ok((out, total))
 }
 
-fn fetch<S: Billing + Certificates>(live: &mut S, source: &Source) -> Result<Vec<u8>, CliError> {
+/// The document's bytes. The inner error is the document's alone, which
+/// `--all` skips; the outer one ends the run.
+fn fetch<S: Billing + Certificates>(live: &mut S, source: &Source) -> Result<Result<Vec<u8>, CliError>, CliError> {
     match source {
         Source::Certificate(c) => live.certificate(c),
-        Source::Invoice(e, entry) => live.invoice_pdf(e, entry).map(|(_, b)| b),
+        Source::Invoice(e, entry) => match live.invoice_pdf(e, entry) {
+            Err(e) if e.is_auth() => Err(e),
+            got => Ok(got.map(|(_, b)| b)),
+        },
     }
 }
 
@@ -394,7 +407,7 @@ pub fn download_one<S: Billing + Certificates>(
         CliError::NotFound("no document with that id".into())
             .with_remedy(format!("`{BIN} documents list` shows the ids"))
     })?;
-    let bytes = fetch(live, &source)?;
+    let bytes = fetch(live, &source)??;
     if output == Some(Path::new("-")) {
         let mut out = std::io::stdout().lock();
         out.write_all(&bytes)
@@ -416,20 +429,27 @@ pub fn download_all<S: Billing + Certificates>(
     live: &mut S,
     dir: &Path,
     json: bool,
+    quiet: bool,
 ) -> Result<(), CliError> {
     crate::fsutil::create_private_dir(dir)?;
     let mut done = Vec::new();
     let mut skipped = Vec::new();
     for (doc, source) in listed(account, live, &RangeArgs::default())?.0 {
-        match fetch(live, &source) {
+        match fetch(live, &source)? {
             Ok(bytes) => {
                 let path = dir.join(doc.file.clone().unwrap_or_else(|| file_name(&doc.id, None)));
                 crate::fsutil::write_private(&path, &bytes)?;
                 done.push(saved(&doc, &path, bytes.len()));
             }
-            Err(e) if e.is_auth() => return Err(e),
-            Err(e) => skipped
-                .push(SkippedDocument::new(doc.id.clone(), e.message()).with_code(pk_cli_documents::SKIP_UPSTREAM)),
+            Err(e) => {
+                let code = e.reason().map_or(pk_cli_documents::SKIP_UPSTREAM, |r| r.slug());
+                skipped.push(SkippedDocument::new(doc.id.clone(), records::with_remedy(&e)).with_code(code));
+            }
+        }
+    }
+    if !quiet {
+        for s in &skipped {
+            eprintln!("skipped {}: {}", s.id, s.reason);
         }
     }
     pk_cli_documents::emit(

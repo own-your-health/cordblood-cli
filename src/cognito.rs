@@ -16,6 +16,7 @@ use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use crate::http::{Answer, Client, Request};
+use crate::password_guard::{Unsigned, Why};
 use crate::srp;
 
 /// The client portal's user pool and app client: public, in the portal's
@@ -32,8 +33,8 @@ pub struct Tokens {
     pub expires_in: u64,
 }
 
-fn call(http: &Client, base: &str, target: &str, body: &Value) -> Result<Answer, CliError> {
-    http.send(
+fn call(http: &Client, base: &str, target: &str, body: &Value) -> Result<Answer, (bool, CliError)> {
+    http.try_send(
         Request::post(base, "application/x-amz-json-1.1", body.to_string())
             .header("X-Amz-Target", format!("AWSCognitoIdentityProviderService.{target}"))
             .header("Origin", "https://clients.cordblood.com"),
@@ -61,6 +62,10 @@ fn refused(a: &Answer, step: &str) -> CliError {
         "PasswordResetRequiredException" | "UserNotConfirmedException" => {
             CliError::Auth(format!("CBR's sign-in needs the account holder at clients.cordblood.com first ({kind})"))
                 .because(Reason::CredentialRefused)
+                .with_remedy(
+                    "sign in once at clients.cordblood.com and finish what it asks, then `cordblood auth login \
+                     --profile <NAME> --username <EMAIL> --overwrite`",
+                )
         }
         "TooManyRequestsException" | "LimitExceededException" => {
             CliError::Upstream(format!("CBR's sign-in is rate-limiting ({kind}); try again later"))
@@ -89,10 +94,46 @@ fn tokens(v: &Value) -> Result<Tokens, CliError> {
     })
 }
 
+/// What Cognito's refusal says of the password (docs/api.md, "Signing in").
+/// `None`: it was not judged.
+fn says(a: &Answer, sent_password: bool) -> Option<Why> {
+    let v: Value = serde_json::from_slice(&a.body).unwrap_or(Value::Null);
+    let kind = v["__type"].as_str().unwrap_or("").rsplit('#').next().unwrap_or("");
+    let message = v["message"].as_str().unwrap_or("").to_ascii_lowercase();
+    match kind {
+        "NotAuthorizedException" if message.contains("attempts exceeded") => Some(Why::Locked),
+        "NotAuthorizedException" if message.contains("incorrect username or password") => Some(Why::Refused),
+        "UserNotFoundException" => Some(Why::Refused),
+        "NotAuthorizedException" | "PasswordResetRequiredException" | "UserNotConfirmedException" => {
+            Some(Why::NeedsPerson)
+        }
+        "TooManyRequestsException" | "LimitExceededException" => None,
+        _ if a.status == 429 || a.status >= 500 => None,
+        _ => sent_password.then_some(Why::OutcomeUnknown),
+    }
+}
+
+/// [`refused`] in a sign-in with the password, with what it says of that.
+fn unsigned(a: &Answer, step: &str, sent_password: bool) -> Unsigned {
+    let error = refused(a, step);
+    match says(a, sent_password) {
+        None => Unsigned::untried(error),
+        Some(why @ Why::Locked) => Unsigned::because(
+            why,
+            CliError::Auth("CBR's sign-in says that there were too many failed sign-ins".into())
+                .because(why.reason())
+                .with_remedy("the account may be locked: wait, or reset the password at clients.cordblood.com"),
+        ),
+        Some(why @ Why::OutcomeUnknown) => Unsigned::because(why, error),
+        Some(why) => Unsigned::because(why, error.because(why.reason())),
+    }
+}
+
 /// Sign in with the password: one attempt, which counts toward the
 /// account's lock whatever its outcome.
-pub fn sign_in(http: &Client, base: &str, username: &Secret, password: &Secret) -> Result<Tokens, CliError> {
-    let client = srp::Client::new()?;
+pub fn sign_in(http: &Client, base: &str, username: &Secret, password: &Secret) -> Result<Tokens, Unsigned> {
+    let unknown = |e| Unsigned::because(Why::OutcomeUnknown, e);
+    let client = srp::Client::new().map_err(Unsigned::untried)?;
     let start = call(
         http,
         base,
@@ -103,28 +144,32 @@ pub fn sign_in(http: &Client, base: &str, username: &Secret, password: &Secret) 
             "AuthParameters": {"USERNAME": username.expose(), "SRP_A": client.public_hex()},
             "ClientMetadata": {},
         }),
-    )?;
+    )
+    .map_err(|(_, e)| Unsigned::untried(e))?;
     if !start.ok() {
-        return Err(refused(&start, "InitiateAuth"));
+        return Err(unsigned(&start, "InitiateAuth", false));
     }
-    let v = start.json("Cognito")?;
+    let v = start.json("Cognito").map_err(Unsigned::untried)?;
     let challenge = v["ChallengeName"].as_str().unwrap_or("");
     if challenge != "PASSWORD_VERIFIER" {
-        return Err(other_challenge(challenge));
+        return Err(Unsigned::because(Why::NeedsPerson, other_challenge(challenge)));
     }
     let p = &v["ChallengeParameters"];
     let field = |k: &str| {
         p[k].as_str()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| CliError::Upstream(format!("Cognito's challenge carries no {k}")))
+            .ok_or_else(|| Unsigned::untried(CliError::Upstream(format!("Cognito's challenge carries no {k}"))))
     };
     let user_id = field("USER_ID_FOR_SRP")?;
     let secret_block = field("SECRET_BLOCK")?;
     let challenge_user = p["USERNAME"].as_str().unwrap_or(user_id);
-    let key = client.session_key(POOL_ID, user_id, password.expose(), field("SRP_B")?, field("SALT")?)?;
+    let key = client
+        .session_key(POOL_ID, user_id, password.expose(), field("SRP_B")?, field("SALT")?)
+        .map_err(Unsigned::untried)?;
     let now = i64::try_from(crate::time::now()).unwrap_or(0);
     let timestamp = srp::timestamp(now);
-    let signature = srp::claim_signature(&key, POOL_ID, user_id, secret_block, &timestamp)?;
+    let signature =
+        srp::claim_signature(&key, POOL_ID, user_id, secret_block, &timestamp).map_err(Unsigned::untried)?;
     let answer = call(
         http,
         base,
@@ -140,15 +185,16 @@ pub fn sign_in(http: &Client, base: &str, username: &Secret, password: &Secret) 
             },
             "ClientMetadata": {},
         }),
-    )?;
+    )
+    .map_err(|(sent, e)| if sent { unknown(e) } else { Unsigned::untried(e) })?;
     if !answer.ok() {
-        return Err(refused(&answer, "RespondToAuthChallenge"));
+        return Err(unsigned(&answer, "RespondToAuthChallenge", true));
     }
-    let v = answer.json("Cognito")?;
+    let v = answer.json("Cognito").map_err(unknown)?;
     if let Some(next) = v["ChallengeName"].as_str().filter(|c| !c.is_empty()) {
-        return Err(other_challenge(next));
+        return Err(Unsigned::because(Why::NeedsPerson, other_challenge(next)));
     }
-    tokens(&v)
+    tokens(&v).map_err(unknown)
 }
 
 fn other_challenge(name: &str) -> CliError {
@@ -156,8 +202,11 @@ fn other_challenge(name: &str) -> CliError {
         "CBR's sign-in asks for `{}`, which cordblood does not answer: it signs in with a password alone",
         if name.is_empty() { "nothing it names" } else { name }
     ))
-    .because(Reason::CredentialRefused)
-    .with_remedy("sign in once at clients.cordblood.com and finish what it asks; docs/api.md, \"Signing in\"")
+    .because(Why::NeedsPerson.reason())
+    .with_remedy(
+        "sign in at clients.cordblood.com and finish what it asks, then sign in here again. If it asks for a code \
+         each time, turn that off there first, or read the account there",
+    )
 }
 
 /// A new ID token from the refresh token. A refused one is exit 3 with
@@ -172,7 +221,8 @@ pub fn refresh(http: &Client, base: &str, refresh_token: &Secret) -> Result<Toke
             "ClientId": CLIENT_ID,
             "AuthParameters": {"REFRESH_TOKEN": refresh_token.expose()},
         }),
-    )?;
+    )
+    .map_err(|(_, e)| e)?;
     if !a.ok() {
         return Err(refused(&a, "the renewal"));
     }
@@ -205,6 +255,58 @@ mod tests {
         assert_eq!(e.exit_code(), 5);
         let e = refused(&answer(500, "nope"), "s");
         assert_eq!(e.exit_code(), 5);
+    }
+
+    /// Every answer docs/api.md lists, and what it says of the password.
+    #[test]
+    fn what_an_answer_says_of_the_password() {
+        let unknown = Some(Why::OutcomeUnknown);
+        for (status, kind, message, sent, why) in [
+            (
+                400,
+                "NotAuthorizedException",
+                "Incorrect username or password.",
+                true,
+                Some(Why::Refused),
+            ),
+            (
+                400,
+                "NotAuthorizedException",
+                "Password attempts exceeded",
+                true,
+                Some(Why::Locked),
+            ),
+            (
+                400,
+                "NotAuthorizedException",
+                "User is disabled.",
+                true,
+                Some(Why::NeedsPerson),
+            ),
+            (
+                400,
+                "UserNotFoundException",
+                "User does not exist.",
+                false,
+                Some(Why::Refused),
+            ),
+            (400, "PasswordResetRequiredException", "", true, Some(Why::NeedsPerson)),
+            (400, "UserNotConfirmedException", "", true, Some(Why::NeedsPerson)),
+            // Rate limits come with a 400.
+            (400, "TooManyRequestsException", "", true, None),
+            (400, "LimitExceededException", "", true, None),
+            (429, "", "", true, None),
+            (503, "", "", true, None),
+            (500, "InternalErrorException", "", true, None),
+            (400, "SomethingNewException", "", true, unknown),
+            (403, "", "", true, unknown),
+            // The password was not sent yet.
+            (400, "SomethingNewException", "", false, None),
+        ] {
+            let body = json!({ "__type": format!("com.example#{kind}"), "message": message }).to_string();
+            assert_eq!(says(&answer(status, &body), sent), why, "{status} {kind} {message}");
+        }
+        assert_eq!(says(&answer(400, "not json"), true), unknown);
     }
 
     #[test]

@@ -104,6 +104,7 @@ pub fn run(cli: &Cli) -> Result<(), CliError> {
                 AuthCmd::Login(args) => {
                     crate::auth::login(args, &profile, ctx.json(), ctx.quiet(), || configured(&ctx.store))
                 }
+                AuthCmd::Retry { force } => crate::auth::retry(store(cli), &profile, &cli.common, *force),
                 AuthCmd::Status => crate::auth::status(&profile, ctx.json(), ctx.quiet()),
                 AuthCmd::Logout => crate::auth::logout(&profile, ctx.json(), ctx.quiet()),
                 AuthCmd::Reset { .. } => unreachable!("handled above"),
