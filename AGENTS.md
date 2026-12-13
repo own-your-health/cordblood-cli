@@ -42,8 +42,9 @@ missing one is exit 2 naming the configured ones.
 
 The vault entry is the bare storage name (`StoredProfile::storage()`), never the
 profile's name, which a rename changes. Every write and removal of a sign-in
-goes through `LoginStore::lock`, which is not re-entrant. A read stores its
-sign-in back with `put_back` only, over the sign-in it started with. `auth
+goes through `LoginStore::lock`, which is not re-entrant. A read stores its time
+with `put_back` only, which changes the entry as it is stored then: its token can
+be newer than the read's. `auth
 login` stops with nothing changed when `held` returns an error: the keychain did
 not give the key. `auth logout`, `profiles remove` and `auth reset` remove
 without reading an entry and need no key; removing a leftover reads the key
@@ -54,7 +55,13 @@ first.
 Read `docs/api.md` before changing a request. Every refused sign-in counts
 toward the account's lock. Never retry a refused sign-in. A command signs in
 with the password at most once, and only after the refresh token is
-refused (`Reader`). Send only the requests the portal itself sends; in
+refused (`Reader`, `src/reauth.rs`), failed or not. That runs inside
+`LoginStore::renew`, which reads the stored sign-in again under the lock. The
+stored password goes through `send_password` only (`src/password_guard.rs`, which
+knows no portal), the certificate's sign-in at `www2` included: it is on record
+before it is sent, and a try that did not sign in stops the next command. A new
+answer of CBR is `Unsigned::untried` only when it shows that the password was not
+judged. Send only the requests the portal itself sends; in
 particular, no SQL of cordblood's own to BillingPlatform.
 
 ## Tests are offline, always

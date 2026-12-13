@@ -28,6 +28,19 @@ fn fixture(path: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/fixtures/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
 }
 
+/// What comes of a password that is right by itself.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fault {
+    /// The password was changed at the portal.
+    Wrong,
+    AttemptsExceeded,
+    /// A code by text message.
+    Code,
+    /// The connection closes.
+    NoAnswer,
+    ServerError,
+}
+
 #[derive(Default)]
 pub struct State {
     /// The ID token the API takes now.
@@ -48,6 +61,10 @@ pub struct State {
     pub slow: Option<(&'static str, std::time::Duration)>,
     /// The invoice file answers 500.
     pub invoice_broken: bool,
+    /// `www2` answers its sign-in with a 401.
+    pub www2_refuses: bool,
+    /// What Cognito answers to a password, when it is not its tokens.
+    pub fault: Option<Fault>,
 }
 
 pub struct Mock {
@@ -220,6 +237,10 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>, root: &str) {
         .requests
         .push(format!("{} {}", req.method, req.path));
     let resp = route(&req, state, root);
+    // No answer: the connection closes.
+    if resp.status == 0 {
+        return;
+    }
     let mut out = format!(
         "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         resp.status,
@@ -264,7 +285,7 @@ fn route(req: &Req, state: &Arc<Mutex<State>>, root: &str) -> Resp {
     }
     if p == "/www2/User/AuthenticateOnly" {
         let v = req.json();
-        if req.header("cwpapikey") != Some(cordblood::auth::WWW2_KEY) {
+        if state.lock().unwrap().www2_refuses || req.header("cwpapikey") != Some(cordblood::auth::WWW2_KEY) {
             return json_resp(401, "{}");
         }
         if v["email"] == EMAIL && v["password"] == PASSWORD {
@@ -345,6 +366,17 @@ fn cognito(req: &Req, state: &Arc<Mutex<State>>) -> Resp {
             .ok();
             if expected.as_deref() != r["PASSWORD_CLAIM_SIGNATURE"].as_str() {
                 return refused();
+            }
+            match s.fault {
+                None => {}
+                Some(Fault::Wrong) => return refused(),
+                Some(Fault::AttemptsExceeded) => {
+                    let body = json!({"__type": "NotAuthorizedException", "message": "Password attempts exceeded"});
+                    return json_resp(400, body.to_string());
+                }
+                Some(Fault::Code) => return json_resp(200, json!({"ChallengeName": "SMS_MFA"}).to_string()),
+                Some(Fault::NoAnswer) => return json_resp(0, ""),
+                Some(Fault::ServerError) => return json_resp(503, ""),
             }
             s.generation += 1;
             s.id_token = format!("example-id-token-{}", s.generation);

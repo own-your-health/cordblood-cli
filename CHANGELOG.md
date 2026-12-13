@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.1
+
+- Fixed: a stored password that did not sign in was sent again by every later
+  command, which can lock the account. What came of a try is now kept beside the
+  password: CBR refused it, said that there were too many tries, or asked for a
+  code, and no later command sends it (exit 3, `error.reason` `password_refused`,
+  `account_locked` or `password_needs_person`). After a try without a readable
+  answer one command sends it once more, 15 minutes later
+  (`password_outcome_unknown`). A rate limit, a server error or no connection does
+  not count. The sign-in for a certificate (`www2.cordblood.com`) sends the same
+  password and is on the same record.
+- `auth retry`: asks, then sends the stored password once more (`auth-retry/v1`;
+  `--force` without a terminal). `auth login --overwrite` clears the record too,
+  with the same password as well.
+- `auth status` has `password_block` (`why`, `at`, `again_at`) while there is a
+  record, and `authenticated` is false while it stops commands and the stored
+  token has ended.
+- Fixed: two commands at once could write an older token over a newer one, and
+  send an old password while `auth login` stored a new one. A renewal now runs
+  under the lock and reads the stored sign-in again there. After a read only its
+  time is written.
+- The first renewal that fails in a command is its last.
+- Going back to 0.2.0 works, and sends a refused password again.
+
 ## 0.2.0
 
 - **Breaking: every command that uses a sign-in names its profile with

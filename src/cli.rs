@@ -98,6 +98,16 @@ pub enum AuthCmd {
     /// Whether a sign-in is stored for --profile, and when it was last used
     /// (auth-status/v1). Sends no request.
     Status,
+    /// Send the stored password once more, after a try that did not sign in
+    /// stopped the commands from doing so (auth-retry/v1): no answer came twice,
+    /// or the password is right again. `auth status` says why they stopped. Asks
+    /// first; without a terminal it needs --force (exit 6). For another password
+    /// use `auth login --overwrite`.
+    Retry {
+        /// Do not ask.
+        #[arg(long)]
+        force: bool,
+    },
     /// Remove the stored email, password and tokens for --profile
     /// (auth-logout/v1).
     Logout,

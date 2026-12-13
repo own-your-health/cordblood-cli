@@ -13,7 +13,8 @@
 //! it is a browser: BillingPlatform's front door refuses other agents
 //! (docs/api.md, "Traps").
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use pk_cli_core::CliError;
 use reqwest::blocking::Client as Http;
@@ -157,6 +158,8 @@ impl<'a> Request<'a> {
 
 pub struct Client {
     http: Http,
+    /// When every request has to be over, inside [`Client::within`].
+    until: Cell<Option<Instant>>,
 }
 
 impl Client {
@@ -168,14 +171,38 @@ impl Client {
             .connect_timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| CliError::Other(format!("building the HTTP client: {e}")))?;
-        Ok(Client { http })
+        Ok(Client {
+            http,
+            until: Cell::new(None),
+        })
+    }
+
+    /// Run `requests` with one time limit for all of them. A renewal holds the
+    /// lock, and has to be done before another run gives up waiting for it.
+    pub fn within<T>(&self, limit: Duration, requests: impl FnOnce() -> T) -> T {
+        self.until.set(Some(Instant::now() + limit));
+        let done = requests();
+        self.until.set(None);
+        done
     }
 
     /// Send one request; no redirect is followed. A URL that is not https
     /// (or a loopback test server) is refused before anything is sent.
     pub fn send(&self, req: Request<'_>) -> Result<Answer, CliError> {
-        pk_cli_core::transport::require_secure_url(req.url)?;
+        self.try_send(req).map_err(|(_, e)| e)
+    }
+
+    /// [`send`](Self::send), and whether the request can have reached the server.
+    pub fn try_send(&self, req: Request<'_>) -> Result<Answer, (bool, CliError)> {
+        pk_cli_core::transport::require_secure_url(req.url).map_err(|e| (false, e))?;
         let mut b = self.http.request(req.method, req.url);
+        if let Some(until) = self.until.get() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err((false, CliError::Upstream("renewing the sign-in took too long".into())));
+            }
+            b = b.timeout(left);
+        }
         for (name, value) in req.headers {
             b = b.header(name, value);
         }
@@ -187,7 +214,11 @@ impl Client {
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
-            CliError::Upstream(format!("could not reach {host}: {}", without_url(&e)))
+            let sent = !(e.is_connect() || e.is_builder());
+            (
+                sent,
+                CliError::Upstream(format!("could not reach {host}: {}", without_url(&e))),
+            )
         })?;
         let status = resp.status().as_u16();
         let headers = resp.headers();
@@ -206,7 +237,10 @@ impl Client {
             .collect();
         let body = resp
             .bytes()
-            .map_err(|e| CliError::Upstream(format!("reading an answer: {}", without_url(&e))))?
+            .map_err(|e| {
+                let e = format!("reading an answer: {}", without_url(&e));
+                (true, CliError::Upstream(e))
+            })?
             .to_vec();
         Ok(Answer {
             status,

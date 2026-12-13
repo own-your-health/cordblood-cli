@@ -62,7 +62,17 @@ password, also exits 3: cordblood answers none of them.
 
 Each refused sign-in counts toward the account's lock. cordblood makes one
 attempt for `auth login`, and in a later command at most one password
-sign-in per run. That happens only after the refresh token is refused.
+sign-in per run. That happens only after the refresh token is refused, under
+cordblood's lock and within 60 seconds. What its answer says of the stored
+password:
+
+| Answer | Next command |
+|---|---|
+| `NotAuthorizedException` "Incorrect username or password.", `UserNotFoundException` | does not send it (`refused`) |
+| `NotAuthorizedException` "Password attempts exceeded" (Cognito's documented text, not seen here) | does not send it (`locked`) |
+| another `NotAuthorizedException`, `PasswordResetRequiredException`, `UserNotConfirmedException`, another challenge | does not send it (`needs_person`) |
+| none after the proof went out, or one that does not read | sends it once more after 15 minutes, then no more (`outcome_unknown`) |
+| `TooManyRequestsException`, `LimitExceededException`, 429, a 5xx, no connection, a failure before the proof is sent | sends it: the password was not judged |
 
 ## The user token
 
@@ -70,7 +80,10 @@ After its Cognito sign-in, the portal also signs in to `www2`:
 `POST /api/User/AuthenticateOnly` with header `cwpapikey: <the portal's
 public web key>` and body `{"email", "password"}`. The answer's `token` is
 the user token, which the certificate link takes as `tk`. cordblood makes
-this call only when it reads a certificate, at most once per run.
+this call only when it reads a certificate, at most once per run. The password is
+the same stored one, so it is on the same record: a 401 (which does not say
+whether the password or the key is wrong), an answer with no token or none at all
+is `outcome_unknown`; a 403, 429 or 5xx is not judged.
 
 ## Reading
 

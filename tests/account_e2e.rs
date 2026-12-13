@@ -8,7 +8,7 @@ mod support_bin;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::{Mock, EMAIL, PASSWORD};
+use support::{Fault, Mock, EMAIL, PASSWORD};
 
 fn tmp() -> std::path::PathBuf {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -455,7 +455,8 @@ fn a_read_never_writes_over_a_newer_sign_in() {
     assert_eq!(codes.iter().collect::<Vec<_>>(), [Some(0), Some(0)]);
     let s = status();
     assert_ne!(s["signed_in_at"], before, "{s}");
-    assert_eq!(s["signed_in_at"], s["used_at"], "the read wrote over it: {s}");
+    // Its own token was dead by then: it went on with the new sign-in's.
+    assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (0, 2));
 
     let mut commands = [w.cmd(), w.cmd()];
     commands[0].args(["profiles", "remove", "home", "--force"]);
@@ -517,6 +518,138 @@ fn a_sign_in_stores_nothing_for_a_profile_removed_meanwhile() {
                 .count(),
             0
         );
+    }
+}
+
+/// One read, and `auth status` after it: the exit code, `error.reason`, and the
+/// status.
+fn read_then_status(w: &World) -> (Option<i32>, Value, Value) {
+    let json = |args: &[&str]| {
+        let out = w.cmd().args(args).args(["--profile", "home"]).output().unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        (out.status.code(), v)
+    };
+    let (code, v) = json(&["patients", "list", "--json"]);
+    let (_, status) = json(&["auth", "status", "--json"]);
+    (code, v["error"]["reason"].clone(), status)
+}
+
+/// A password that CBR did not take is sent once, whatever runs after it:
+/// refused, past the limit of tries, asked for a code, or twice without an
+/// answer. Why is in `auth status`. A server error judged nothing, and stops
+/// nothing.
+#[test]
+fn a_password_that_did_not_sign_in_is_sent_once() {
+    let fault = |w: &World, f: Option<Fault>| w.mock.state.lock().unwrap().fault = f;
+    for (f, code, why, reason) in [
+        (Fault::Wrong, 3, "refused", "password_refused"),
+        (Fault::AttemptsExceeded, 3, "locked", "account_locked"),
+        (Fault::Code, 3, "needs_person", "password_needs_person"),
+        (Fault::NoAnswer, 5, "outcome_unknown", "password_outcome_unknown"),
+    ] {
+        let w = World::signed_in();
+        w.mock.revoke_refresh();
+        fault(&w, Some(f));
+        let (first, _, status) = read_then_status(&w);
+        assert_eq!(first, Some(code), "{why}");
+        assert_eq!(status["authenticated"], false, "{status}");
+        assert_eq!(status["password_block"]["why"], why, "{status}");
+        // One without an answer may be tried once more, later.
+        assert_eq!(
+            status["password_block"]["again_at"].is_string(),
+            why == "outcome_unknown"
+        );
+        for _ in 0..2 {
+            let (again, said, _) = read_then_status(&w);
+            assert_eq!((again, said), (Some(3), reason.into()));
+        }
+        assert_eq!(w.mock.sign_ins(), 2, "the sign-in and one try: {why}");
+
+        // A person has it sent once more: not without being asked, and the record
+        // stays while nothing judges the password.
+        fault(&w, Some(Fault::ServerError));
+        let retry = |force: &[&str]| {
+            let mut c = w.cmd();
+            c.args(["auth", "retry", "--profile", "home"]).args(force);
+            c.assert()
+        };
+        retry(&[]).code(6);
+        assert_eq!(w.mock.sign_ins(), 2);
+        retry(&["--force"]).code(5);
+        assert_eq!(w.mock.sign_ins(), 3);
+        let (stopped, said, after) = read_then_status(&w);
+        assert_eq!((stopped, said), (Some(3), reason.into()));
+        assert_eq!(after["password_block"], status["password_block"]);
+        assert_eq!(w.mock.sign_ins(), 3);
+
+        fault(&w, None);
+        let refreshes = w.mock.refreshes();
+        retry(&["--force"]).success();
+        assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (refreshes, 4));
+        let (after, _, status) = read_then_status(&w);
+        assert_eq!((after, &status["password_block"]), (Some(0), &Value::Null));
+        retry(&["--force"]).code(2);
+    }
+
+    let w = World::signed_in();
+    w.mock.revoke_refresh();
+    fault(&w, Some(Fault::ServerError));
+    for sign_ins in [2, 3] {
+        let (code, _, status) = read_then_status(&w);
+        assert_eq!((code, &status["password_block"]), (Some(5), &Value::Null));
+        assert_eq!(w.mock.sign_ins(), sign_ins);
+    }
+}
+
+/// The second sign-in, for a certificate, sends the same password and is on the
+/// same record: one that does not say whether it was right is not sent again for
+/// the next certificate, nor by the next command.
+#[test]
+fn a_certificates_sign_in_is_on_the_same_record() {
+    let w = World::signed_in();
+    w.mock.state.lock().unwrap().www2_refuses = true;
+    let sent = || {
+        let all = w.mock.requests();
+        all.iter().filter(|r| r.contains("AuthenticateOnly")).count()
+    };
+    let dir = tmp();
+    let download = || {
+        let mut c = w.cmd();
+        c.args(["documents", "download", "--all", "--profile", "home", "-o"]);
+        c.arg(&dir).output().unwrap().status.code()
+    };
+    assert_eq!(download(), Some(3));
+    assert_eq!(sent(), 1);
+    let (reads, _, status) = read_then_status(&w);
+    assert_eq!(status["password_block"]["why"], "outcome_unknown", "{status}");
+    // The stored token still reads.
+    assert_eq!((reads, &status["authenticated"]), (Some(0), &Value::Bool(true)));
+    assert_eq!(download(), Some(3));
+    assert_eq!((sent(), w.mock.sign_ins()), (1, 1));
+}
+
+/// Another run renews while this one waits for its answer: this one goes on with
+/// the token that run stored, and the newer one stays in the vault.
+#[test]
+fn two_runs_renew_once() {
+    let w = World::signed_in();
+    let read = || {
+        let mut c = w.cmd();
+        c.args(["patients", "list", "--profile", "home"]);
+        c
+    };
+    for (end, sign_ins) in [(Mock::expire_token as fn(&Mock), 1), (Mock::revoke_refresh, 2)] {
+        end(&w.mock);
+        let before = w.mock.refreshes();
+        let mut other = read();
+        let (tell, code) = std::sync::mpsc::channel();
+        w.mock
+            .meanwhile(move || tell.send(other.output().unwrap().status.code()).unwrap());
+        read().assert().success();
+        assert_eq!(code.recv().unwrap(), Some(0));
+        assert_eq!((w.mock.refreshes(), w.mock.sign_ins()), (before + 1, sign_ins));
+        read().assert().success();
+        assert_eq!(w.mock.refreshes(), before + 1, "the stored token is the live one");
     }
 }
 

@@ -14,10 +14,11 @@
 //! then be set, and its key is a file beside it ([`TestFileKeys`]), not a
 //! keychain item. No test reads or writes the keychain.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 
 use pk_cli_auth::profile::{store_renewal, vault_leftovers};
-use pk_cli_auth::refresh_lock::RefreshLock;
+use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
 use pk_cli_auth::vault::{Held, KeyState, KeyStore, Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
@@ -26,6 +27,7 @@ use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::BIN;
+use crate::password_guard::PasswordGuard;
 
 /// Names the keychain service holding the vault's key instead of
 /// `piekstra.cordblood`, and moves the vault under `$XDG_CONFIG_HOME`. For
@@ -47,6 +49,8 @@ pub struct Login {
     pub signed_in_at: Option<String>,
     /// When a read last went through, RFC 3339 UTC.
     pub used_at: Option<String>,
+    /// Whether a run may still send the password by itself.
+    pub guard: PasswordGuard,
 }
 
 #[derive(Serialize)]
@@ -63,6 +67,8 @@ struct EntryOut<'a> {
     signed_in_at: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     used_at: Option<&'a str>,
+    #[serde(flatten)]
+    guard: &'a PasswordGuard,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +85,8 @@ struct EntryIn {
     signed_in_at: Option<String>,
     #[serde(default)]
     used_at: Option<String>,
+    #[serde(flatten)]
+    guard: PasswordGuard,
 }
 
 /// What tells a sign-in from another one: the account, and when it was signed in
@@ -107,6 +115,7 @@ impl Login {
             id_expires_at: self.id_expires_at,
             signed_in_at: self.signed_in_at.as_deref(),
             used_at: self.used_at.as_deref(),
+            guard: &self.guard,
         }
     }
 
@@ -120,6 +129,7 @@ impl Login {
             id_expires_at: read.id_expires_at,
             signed_in_at: read.signed_in_at,
             used_at: read.used_at,
+            guard: read.guard,
         })
     }
 }
@@ -200,25 +210,58 @@ impl LoginStore {
         self.lock.before_signin()
     }
 
-    /// Store what a command made of the sign-in it read before (`seen`), under
-    /// the lock. Only while the stored one is that sign-in still and the
-    /// profile is configured (`load` reads the profiles as they are now): a
-    /// newer sign-in, which can be another account's, is never written over.
-    /// Whether it wrote.
+    /// Change the stored sign-in, under the lock and as it is then. Only while it
+    /// is the one the command read before (`seen`) and the profile is configured
+    /// (`load` reads the profiles as they are now). What another run renewed
+    /// meanwhile stays. Whether it wrote.
     pub fn put_back(
         &self,
         load: impl FnOnce() -> Result<Profiles, CliError>,
         profile: &StoredProfile,
         seen: &Seen,
-        login: &Login,
+        change: impl FnOnce(&mut Login),
     ) -> Result<bool, CliError> {
         self.lock.hold(|| match self.get(profile)? {
-            Some(stored) if stored.seen() == *seen => {
-                store_renewal(load, profile, |_| self.put(profile, login))?;
+            Some(mut stored) if stored.seen() == *seen => {
+                change(&mut stored);
+                store_renewal(load, profile, |_| self.put(profile, &stored))?;
                 Ok(true)
             }
             _ => Ok(false),
         })
+    }
+
+    /// One renewal under the lock, so two runs never spend one refresh token or
+    /// send one password twice. The stored sign-in is read again there: `due`
+    /// says whether it still wants renewing, or another run has done it, and
+    /// `grant` renews it in place, with the password as it is stored now. One of
+    /// another account is refused with nothing sent, and so is a profile that was
+    /// removed. `grant` is also given the write it has to make before it sends the
+    /// password (`send_password`). Beside the sign-in, why it could not be stored,
+    /// if it could not.
+    pub fn renew(
+        &self,
+        load: impl Fn() -> Result<Profiles, CliError>,
+        profile: &StoredProfile,
+        username: &Secret,
+        due: impl FnOnce(&Login) -> bool,
+        grant: impl FnOnce(&mut Login, &dyn Fn(&Login) -> Result<(), CliError>) -> Result<(), CliError>,
+    ) -> Result<(Login, Option<CliError>), CliError> {
+        let unstored = Cell::new(None);
+        let same = |latest: &Login| Ok(latest.username.expose() == username.expose());
+        let put = |login: &Login| store_renewal(&load, profile, |_| self.put(profile, login));
+        let login = self.lock.renew(
+            Renewing::For(&same),
+            || self.load(profile),
+            due,
+            |mut latest| {
+                load()?.holder(profile)?;
+                grant(&mut latest, &put)?;
+                unstored.set(put(&latest).err());
+                Ok(latest)
+            },
+        )?;
+        Ok((login, unstored.into_inner()))
     }
 
     /// Delete the profile's sign-in, which is all cordblood keeps for it in
@@ -400,6 +443,7 @@ mod tests {
             id_expires_at: Some(1_767_225_600),
             signed_in_at: Some("2026-01-02T03:04:05Z".into()),
             used_at: None,
+            guard: Default::default(),
         }
     }
 
@@ -490,8 +534,14 @@ mod tests {
             ..login
         };
         let back = |load: &Profiles, at: &str| {
-            let login = used(dummy(), at);
-            store.put_back(|| Ok(load.clone()), &home(), &dummy().seen(), &login)
+            store.put_back(
+                || Ok(load.clone()),
+                &home(),
+                &dummy().seen(),
+                |l| {
+                    l.used_at = Some(at.into());
+                },
+            )
         };
         let at = || store.get(&home()).unwrap().and_then(|l| l.used_at);
 
