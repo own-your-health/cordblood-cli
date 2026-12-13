@@ -203,7 +203,10 @@ fn other_challenge(name: &str) -> CliError {
         if name.is_empty() { "nothing it names" } else { name }
     ))
     .because(Why::NeedsPerson.reason())
-    .with_remedy("sign in once at clients.cordblood.com and finish what it asks; docs/api.md, \"Signing in\"")
+    .with_remedy(
+        "sign in at clients.cordblood.com and finish what it asks, then sign in here again. If it asks for a code \
+         each time, turn that off there first, or read the account there",
+    )
 }
 
 /// A new ID token from the refresh token. A refused one is exit 3 with

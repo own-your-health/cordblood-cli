@@ -138,8 +138,11 @@ fn way_on(profile: &ProfileName, block: &PasswordBlock) -> String {
             "the account may be locked: wait, or reset the password at clients.cordblood.com; then {new}, or with the \
              same password {retry}"
         ),
+        // A code at every sign-in: each try would send another one.
         (Why::NeedsPerson, None) => format!(
-            "sign in once at clients.cordblood.com and finish what it asks; then {retry}, or with another password, {new}"
+            "sign in at clients.cordblood.com and finish what it asks. Once it asks for nothing more, {retry}, or with \
+             another password, {new}. If it asks for a code each time, turn that off there first, or read the account \
+             there"
         ),
         (Why::OutcomeUnknown, None) => format!("{retry} sends it once more; with another password, {new}"),
     }

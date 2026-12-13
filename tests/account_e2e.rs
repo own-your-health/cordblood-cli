@@ -646,6 +646,7 @@ fn what_to_do_is_named_at_once() {
         };
         let first = remedy();
         assert!(first.contains("cordblood auth login --overwrite"), "{first}");
+        assert_eq!(first.contains("a code each time"), f == Fault::Code, "{first}");
         assert_eq!(remedy(), first);
         assert_eq!(w.mock.sign_ins(), 2);
     }
