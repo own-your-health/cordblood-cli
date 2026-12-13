@@ -666,6 +666,27 @@ fn a_certificates_sign_in_stops_certificates_only() {
     let trailer = stream.last().unwrap();
     assert_eq!(trailer["complete"], true, "{trailer}");
     assert!(trailer.to_string().contains("cordblood auth retry"), "{trailer}");
+    // A person reads on stderr what is missing and why; `-q` leaves it out.
+    let text = |args: &[&str]| {
+        let mut c = w.cmd();
+        let out = c
+            .args(args)
+            .args(["--profile", "home"])
+            .current_dir(tmp())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        String::from_utf8_lossy(&out.stderr).to_string()
+    };
+    let all = text(&["documents", "download", "--all"]);
+    assert_eq!(all.matches("skipped ").count(), 2, "{all}");
+    for said in [all, text(&["records", "export", "--ndjson", "--patient", &child])] {
+        assert!(
+            said.contains("skipped ") && said.contains("cordblood auth retry"),
+            "{said}"
+        );
+    }
+    assert_eq!(text(&["-q", "documents", "download", "--all"]), "");
     let id = w.json(&["documents", "list"])["items"][0]["id"]
         .as_str()
         .unwrap()

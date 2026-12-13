@@ -171,7 +171,8 @@ sign-ins and settings. Scripts change where they relied on one of these:
   `account_locked` or `password_needs_person`, from `auth login` too (it was
   `credential_refused`). No later command sends that password.
 - `documents download --all` and a child's `records export` skip a certificate
-  that is refused, and are exit 0 (they were exit 3). `skipped` says why.
+  that is refused, and are exit 0 (they were exit 3). `skipped` says why, and
+  stderr too.
 - A read whose renewed sign-in could not be stored succeeds with a warning. It
   failed.
 
