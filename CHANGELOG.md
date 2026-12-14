@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0
+
+On cli-common v0.57.0 and medical-common v0.6.21 (from v0.56.0 and v0.6.17).
+
+- **Breaking: `auth reset` is cli-common's.** `auth-reset/v1` counts what went as
+  `entries_removed`. `removed`, the same count, is still there and deprecated:
+  it goes at the next minor version; read `entries_removed`. It also gives
+  `ended_at_provider: false` and, where the names read without a dialog,
+  `entries_of_no_profile`. It asks, or needs `--force` (exit 6), as before.
+- **A command that nobody watches no longer waits for ever for the keychain.**
+  Without a terminal it ends after 60 seconds with exit 3 (`key_not_read`). Do not
+  run it again at once, since each run raises another dialog: answer the dialog,
+  or run `cordblood auth key` at the screen and choose Always Allow.
+  `CORDBLOOD_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none.
+- **A missing, unknown or malformed `--profile` has a reason in the JSON error**:
+  `profile_required`, `profile_unknown`, `profile_invalid`. Exit 2, as before.
+- **Going back**: the first `profiles add` or `rename` of this release keeps the
+  config as it was, in `config.json.before-storage-names`. To return to 0.3.0,
+  install it and put that file in the place of `config.json`. Profiles added since
+  are not in it.
+- New: `auth key` reads the vault's key past every cache and says whether macOS
+  asked (auth-key/v1). Run it once at the screen after an install or an update.
+- New: `records export --ndjson` that fails before its stream begins ends stderr
+  with its `--json` error document, so medrec reads its reason. The stream, and
+  stdout, are as before; `--ndjson --json` is still refused.
+- `CORDBLOOD_KEYCHAIN_SERVICE` no longer puts the vault's key in a file: in a
+  release build the key of that service is a keychain item. The tests' key file is
+  in a build with the feature `test-keys` alone (`CORDBLOOD_TEST_KEYS`).
+- The stored password's guard and the one renewal per run are cli-common's
+  (`password_guard`, `reauth::RunRenewal`). What is stored is read as before.
+
 ## 0.3.0
 
 - **Breaking: `error.reason` for a sign-in that CBR refuses says which of three

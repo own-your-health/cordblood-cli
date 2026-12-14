@@ -16,8 +16,8 @@ use pk_cli_secrets::Secret;
 use serde_json::{json, Value};
 
 use crate::http::{Answer, Client, Request};
-use crate::password_guard::{Unsigned, Why};
 use crate::srp;
+use pk_cli_auth::password_guard::{Unsigned, Why};
 
 /// The client portal's user pool and app client: public, in the portal's
 /// own JavaScript.

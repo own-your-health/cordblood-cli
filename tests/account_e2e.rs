@@ -1,7 +1,8 @@
 //! Every reading command, end to end against the synthetic CBR of
 //! `support`: the sign-in, the renewals, the two records streams, the
 //! documents and the payments. The vault is a test one under a temp config
-//! directory (`CORDBLOOD_KEYCHAIN_SERVICE`), so no keychain item is read.
+//! directory (`CORDBLOOD_KEYCHAIN_SERVICE` with `CORDBLOOD_TEST_KEYS`, in a build
+//! with the feature `test-keys`), so no keychain item is read.
 
 mod support;
 mod support_bin;
@@ -41,6 +42,7 @@ impl World {
     fn cmd(&self) -> Command {
         let mut c = support_bin::command();
         c.env("CORDBLOOD_KEYCHAIN_SERVICE", "piekstra.cordblood.hermetic-tests")
+            .env("CORDBLOOD_TEST_KEYS", "1")
             .env("XDG_CONFIG_HOME", &self.config)
             // A config write takes its lock under HOME.
             .env("HOME", self.config.join("home"))

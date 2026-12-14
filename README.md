@@ -97,7 +97,8 @@ A bill and the units it pays storage for share the enrollment number
 
 | Command | |
 |---|---|
-| `auth login\|status\|retry\|logout\|reset` | the sign-in, kept in an encrypted vault whose key is in the keychain. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more), and in `certificate_block` the same for certificates, which have a sign-in of their own. `authenticated` is false once neither the token, the refresh token nor the password can be used. `retry` asks, then sends it once more, to CBR or, when only certificates are stopped, to `www2.cordblood.com`; `sign_in` and `certificates_blocked` say which one and what is left (`auth-retry/v1`). With nothing to retry it sends nothing, is exit 0 and prints `"sent": false`; `signed_in` then says only that a sign-in is stored, not that the password was accepted |
+| `auth key` | read the vault's key past every cache and say whether macOS asked (auth-key/v1); no profile. Run it once at the screen after an install or an update and choose "Always Allow"; `--no-dialog` then checks, exit 0 when the next read raises no dialog, exit 3 when it would |
+| `auth login\|status\|retry\|logout\|reset` | the sign-in, kept in an encrypted vault whose key is in the keychain. `status --json` has in `password_block` the last try of the stored password that did not sign in (`reason`, `at`, and `again_at` where a command may try once more), and in `certificate_block` the same for certificates, which have a sign-in of their own. `authenticated` is false once neither the token, the refresh token nor the password can be used. `retry` asks, then sends it once more, to CBR or, when only certificates are stopped, to `www2.cordblood.com`; `sign_in` and `certificates_blocked` say which one and what is left (`auth-retry/v1`). With nothing to retry it sends nothing, is exit 0 and prints `"sent": false`; `signed_in` then says only that a sign-in is stored, not that the password was accepted. `reset` is cli-common's `auth-reset/v1`: it counts what went as `entries_removed`, and as `removed`, the same count, which is deprecated and goes at the next minor version |
 | `profiles list\|add\|rename\|remove\|leftovers` | one profile per CBR account (profile-list/v1, profile-change/v1, profile-leftovers/v1, profile-leftover-removed/v1) |
 | `patients list` | the account holder and each child (patient-list/v1) |
 | `units list` | the stored units (unit-list/v1) |
@@ -110,12 +111,22 @@ A bill and the units it pays storage for share the enrollment number
 | Exit code | When |
 | --- | --- |
 | 0 | ok |
-| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`cordblood auth reset`), what is stored does not read (`cordblood auth logout`), or the key was not given: its dialog was denied, or the keychain is locked with nobody to ask (`error.reason` is `key_not_read`; nothing is lost, so run the command again and allow it). While the dialog is open the command waits |
+| 1 | other errors. `auth retry` when another command tried or stored a password while it was asking (`error.reason` is `password_state_changed`; nothing was sent). From the keychain: the vault's key is lost (`cordblood auth reset`), what is stored does not read (`cordblood auth logout`), or the key was not given at a terminal: its dialog was denied there, or the keychain is locked; nothing is lost, so run the command again and allow it. While the dialog is open the command waits |
 | 2 | usage |
-| 3 | no sign-in is stored, or CBR refused it. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also `profiles leftovers --no-dialog` when a dialog is needed, and when its `--wait` ran out (`error.reason` is `key_not_read`) |
+| 3 | no sign-in is stored, or CBR refused it. `error.reason` is `password_refused`, `account_locked`, `password_needs_person` or `password_outcome_unknown` when an earlier try of the stored password stops this command: nothing was sent. The first three are also the reasons when this command's own try, or `auth login`, gets that answer. `account_mismatch`: the profile was signed in as another account while the command ran; nothing was sent. Also the vault's key not given with nobody to answer: a read without a terminal that waited 60 seconds for its dialog (`CORDBLOOD_KEYCHAIN_WAIT` sets another wait in seconds, `0` for none; do not run it again at once, since each run raises another dialog: answer it, or run `cordblood auth key` at the screen), `profiles leftovers` with `--no-dialog` or `--wait`, and `auth key` whenever it did not get the key |
 | 4 | not found |
 | 5 | CBR or the network failed; the keychain is out of reach (`error.reason` is `keychain_unreachable`: the process outlived its login session, or runs with another HOME); or another cordblood held the lock on the stored sign-ins for too long. After that last one `auth logout` has deleted the sign-in: run it again to finish |
 | 6 | a command that asks first (`auth retry`, `auth reset`, `profiles remove`, `profiles leftovers --remove`) without a terminal to ask on and without `--force` |
+
+A key that was not given has `error.reason` `key_not_read`, whatever the exit
+code: exit 1 at a terminal, exit 3 without one past its wait, and exit 3 from
+`auth key` always (cli-common's `auth key` contract, DESIGN.md §1.4). A script
+that must tell "allow the keychain's dialog" from "sign in again" reads
+`error.reason`.
+
+`records export --ndjson` that fails before its stream begins prints the error
+line, then its `--json` error document (`{"error": {code, message, reason?,
+remedy?}}`) as the last line of stderr, so medrec reads why; stdout stays empty.
 
 ## Profiles
 

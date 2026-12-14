@@ -11,15 +11,20 @@
 //!
 //! [`KEYCHAIN_SERVICE_ENV`] is for the tests and the smoke run: while it is
 //! set, the vault is under `$XDG_CONFIG_HOME/cordblood/vault`, which must
-//! then be set, and its key is a file beside it ([`TestFileKeys`]), not a
-//! keychain item. No test reads or writes the keychain.
+//! then be set, and its key is a keychain item of that service. In a build
+//! with the feature `test-keys` alone, which no release has, [`TEST_KEYS_ENV`]
+//! puts the key in a file beside the vault instead (`TestFileKeys`), so the
+//! black-box tests read and write no keychain item. No variable moves the key
+//! of an installed `cordblood` into a file.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 
 use pk_cli_auth::profile::{store_renewal, vault_leftovers};
 use pk_cli_auth::refresh_lock::{RefreshLock, Renewing};
-use pk_cli_auth::vault::{Held, KeyState, KeyStore, Vault, KEY_UNUSABLE};
+#[cfg(feature = "test-keys")]
+use pk_cli_auth::vault::KeyStore;
+use pk_cli_auth::vault::{Held, KeyState, Vault, KEY_UNUSABLE};
 use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
 use pk_cli_config::profile::{ProfileName, Profiles, StorageName, StoredProfile};
 use pk_cli_core::{CliError, Reason};
@@ -27,12 +32,17 @@ use pk_cli_secrets::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::BIN;
-use crate::password_guard::PasswordGuard;
+use pk_cli_auth::password_guard::PasswordGuard;
 
 /// Names the keychain service holding the vault's key instead of
 /// `piekstra.cordblood`, and moves the vault under `$XDG_CONFIG_HOME`. For
 /// the tests and the smoke run only.
 pub const KEYCHAIN_SERVICE_ENV: &str = "CORDBLOOD_KEYCHAIN_SERVICE";
+
+/// With [`KEYCHAIN_SERVICE_ENV`], in a build with the feature `test-keys`: the
+/// vault's key in a file beside the vault. Read by no release.
+#[cfg(feature = "test-keys")]
+pub const TEST_KEYS_ENV: &str = "CORDBLOOD_TEST_KEYS";
 
 /// A stored sign-in. Everything but the times is a secret and never printed.
 pub struct Login {
@@ -161,7 +171,8 @@ impl LoginStore {
     pub fn open() -> Result<LoginStore, CliError> {
         let vault = match service_override(service_env().as_deref()) {
             None => Vault::for_binary(BIN)?,
-            Some(_) => {
+            #[cfg(feature = "test-keys")]
+            Some(_) if std::env::var_os(TEST_KEYS_ENV).is_some_and(|v| !v.is_empty()) => {
                 let dir = test_vault_dir()?;
                 Vault::new(
                     TestFileKeys {
@@ -170,12 +181,18 @@ impl LoginStore {
                     dir,
                 )
             }
+            Some(service) => Vault::new(pk_cli_secrets::CredentialStore::new(service), test_vault_dir()?),
         };
         let lock = match hermetic() {
             false => RefreshLock::for_binary(BIN)?,
             true => lock_beside(&vault),
         };
         Ok(LoginStore { vault, lock })
+    }
+
+    /// The vault, for `auth reset` (`pk_cli_auth::reset::Reset`).
+    pub fn vault(&self) -> &Vault {
+        &self.vault
     }
 
     /// A store over `vault`: the tests' in-memory one.
@@ -332,20 +349,23 @@ impl LoginStore {
     }
 }
 
-/// The vault's key as an owner-only file, for the tests and the smoke run
-/// alone ([`KEYCHAIN_SERVICE_ENV`]): each `cordblood` a test runs is a new process
-/// on a freshly built binary, which a keychain item would make ask for
-/// approval.
+/// The vault's key as an owner-only file, for the black-box tests alone
+/// ([`TEST_KEYS_ENV`], in a build with the feature `test-keys`): each
+/// `cordblood` a test runs is a new process on a freshly built binary, which a
+/// keychain item would make ask for approval.
+#[cfg(feature = "test-keys")]
 struct TestFileKeys {
     dir: PathBuf,
 }
 
+#[cfg(feature = "test-keys")]
 impl TestFileKeys {
     fn path(&self, account: &str) -> PathBuf {
         self.dir.join(account.replace(['/', '\\'], "_"))
     }
 }
 
+#[cfg(feature = "test-keys")]
 impl KeyStore for TestFileKeys {
     fn get(&self, account: &str) -> Result<Option<Secret>, CliError> {
         match std::fs::read_to_string(self.path(account)) {
@@ -383,7 +403,7 @@ fn remedied(e: CliError, profile: &ProfileName) -> CliError {
 }
 
 /// The error of a lost key, naming cordblood's own way out.
-fn lost_key(e: CliError) -> CliError {
+pub fn lost_key(e: CliError) -> CliError {
     match e.reason() {
         Some(KEY_UNUSABLE) => e.with_remedy(format!(
             "{BIN} auth reset removes every sign-in and the key, for every --config; then sign in again"
