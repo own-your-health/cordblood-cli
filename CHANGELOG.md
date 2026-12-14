@@ -5,7 +5,8 @@
 On cli-common v0.57.0 and medical-common v0.6.21 (from v0.56.0 and v0.6.17).
 
 - **Breaking: `auth reset` is cli-common's.** `auth-reset/v1` counts what went as
-  `entries_removed`, and as `sessions_removed`; `removed` is gone. It also gives
+  `entries_removed`. `removed`, the same count, is still there and deprecated:
+  it goes at the next minor version; read `entries_removed`. It also gives
   `ended_at_provider: false` and, where the names read without a dialog,
   `entries_of_no_profile`. It asks, or needs `--force` (exit 6), as before.
 - **A command that nobody watches no longer waits for ever for the keychain.**

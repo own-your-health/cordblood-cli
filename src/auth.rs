@@ -1,4 +1,5 @@
-//! `auth login`, `auth status`, `auth logout` and `auth reset`, and
+//! `auth login`, `auth status` and `auth logout` (`auth reset` is
+//! cli-common's, in `app`), and
 //! [`Reader`]: reads on CBR's client API as one profile, renewing the ID
 //! token by itself (the refresh token first, the password once if that is
 //! refused).

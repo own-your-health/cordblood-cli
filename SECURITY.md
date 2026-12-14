@@ -52,7 +52,9 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   storage name that no profile in the config has, and `--remove` deletes it
   after asking. CBR is not told of a removal.
 - A keychain dialog that is denied stops `auth login` before the password is
-  read, with nothing changed. While it is open, the command waits.
+  read, with nothing changed. While it is open, the command waits at a
+  terminal; without one it waits 60 seconds and ends with exit 3
+  (`key_not_read`), nothing changed.
 
 ## What cordblood never does
 
