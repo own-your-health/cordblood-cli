@@ -41,11 +41,13 @@ jobs:
       - name: fmt
         run: cargo fmt --check
 
+      # The black-box tests need the tests' key file, which only a build with
+      # the feature `test-keys` has; a release has none (make smoke checks).
       - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: make lint
 
       - name: test
-        run: cargo test --locked
+        run: cargo test --locked --features test-keys
 
       - name: smoke
         run: make smoke
