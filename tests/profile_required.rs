@@ -16,6 +16,7 @@ fn commands() -> Commands {
             ("auth retry", &["--force"], Login),
             ("auth logout", &[], Login),
             ("auth reset", &[], Nothing),
+            ("auth key", &[], Nothing),
             ("patients list", &[], Records),
             ("units list", &[], Records),
             ("payments list", &[], Records),

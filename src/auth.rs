@@ -11,7 +11,7 @@ use pk_cli_auth::profile::store_signin;
 use pk_cli_auth::vault::{Held, KEY_UNUSABLE};
 use pk_cli_auth::{AuthLogin, AuthMethod, AuthStatus};
 use pk_cli_config::profile::command::DropEntry;
-use pk_cli_config::profile::leftovers::{Leftover, Leftovers, LeftoversArgs};
+use pk_cli_config::profile::leftovers::Leftover;
 use pk_cli_config::profile::{ProfileName, Profiles, StoredProfile};
 use pk_cli_config::ConfigStore;
 use pk_cli_core::{confirm, output, CliError, Reason};
@@ -22,9 +22,9 @@ use crate::app::configured;
 use crate::cli::{LoginCmd, BIN};
 use crate::cognito::{self, Tokens};
 use crate::http::{Answer, Client, Endpoints, Request};
-use crate::password_guard::{send_password, PasswordBlock, PasswordGuard, Sender, Unsigned, Why};
-use crate::reauth::RunRenewal;
 use crate::session::{Login, LoginStore, Seen};
+use pk_cli_auth::password_guard::{send_password, PasswordBlock, PasswordGuard, Sender, Unsigned, Why};
+use pk_cli_auth::reauth::RunRenewal;
 
 /// The client portal's key for `www2.cordblood.com/api`: public, sent by the
 /// portal's own JavaScript to every visitor (docs/api.md, "The user token").
@@ -383,58 +383,6 @@ pub fn remove_login(store: &LoginStore, gone: &StoredProfile, drop_entry: DropEn
 pub fn remove_leftover(store: &LoginStore, left: &Leftover) -> Result<(), CliError> {
     store.read_key()?;
     store.remove_leftover(left)
-}
-
-/// What `auth reset` asks. One vault serves every `--config`, so it names
-/// how many sign-ins no profile of this one has, when the vault can be
-/// listed without a keychain dialog; its key is often why one resets it.
-fn reset_question(store: &LoginStore, load: impl FnOnce() -> Result<Profiles, CliError>) -> String {
-    let quietly = LeftoversArgs {
-        no_dialog: true,
-        ..Default::default()
-    };
-    let others = load().and_then(|profiles| {
-        let mut found = Leftovers::new(BIN, &profiles)?;
-        store.leftovers(&quietly, &mut found)?;
-        Ok(found.list().leftovers.iter().map(|l| l.entries).sum::<usize>())
-    });
-    let others = match others {
-        Ok(0) | Err(_) => String::new(),
-        Ok(1) => ", 1 of them of no profile in this config".into(),
-        Ok(n) => format!(", {n} of them of no profile in this config"),
-    };
-    format!(
-        "Remove every sign-in in {BIN}'s vault{others}, and the vault's key? CBR is not told. \
-         Every --config shares the vault. Each profile signs in again after"
-    )
-}
-
-/// `auth reset`: every sign-in in the vault and its key, whichever `--config`
-/// they are of, removed under the refresh lock and the vault's key lock
-/// ([`LoginStore::clear`]). For a key that is lost or damaged, when no
-/// sign-in reads; the profiles stay.
-/// Destructive, so it asks on a terminal and needs `--force` otherwise
-/// (exit 6), decided before the vault is opened.
-pub fn reset(
-    force: bool,
-    interactive: bool,
-    json: bool,
-    quiet: bool,
-    load: impl FnOnce() -> Result<Profiles, CliError>,
-) -> Result<(), CliError> {
-    let what = "remove every --config's sign-ins and the vault's key";
-    pk_cli_core::confirm::require_confirmable(force, interactive, what)?;
-    let store = LoginStore::open()?;
-    if !force {
-        pk_cli_core::confirm::confirm(force, &reset_question(&store, load))?;
-    }
-    let removed = store.clear()?;
-    if json {
-        output::json(&json!({ "schema": "auth-reset/v1", "removed": removed }));
-    } else if !quiet {
-        eprintln!("removed {removed} stored sign-in(s) and the vault's key");
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------- reads
@@ -965,29 +913,6 @@ mod tests {
             guard: Default::default(),
             www2_guard: Default::default(),
         }
-    }
-
-    /// One vault serves every `--config`: the question says so, with how many
-    /// sign-ins are of no profile here. Counting them asks the person nothing:
-    /// with a keychain that would show a dialog, the number is left out.
-    #[test]
-    fn a_reset_says_what_it_takes_from_other_configs() {
-        let dir = temp_dir("reset");
-        let keys = Arc::new(MemoryKeys::new());
-        let open = || LoginStore::with_vault(Vault::new(keys.clone(), dir.join("vault")));
-        for name in ["adult1", "adult2"] {
-            open().put(&stored(name), &dummy()).unwrap();
-        }
-        let one = || Ok(serde_json::from_str(r#"{"adult1":{}}"#).unwrap());
-        let asked = reset_question(&open(), one);
-        assert!(asked.contains("vault, 1 of them of no profile"), "{asked}");
-        keys.refuse(Refusal::Denied);
-        let reads = keys.reads();
-        let asked = reset_question(&open(), one);
-        assert!(!asked.contains("of them"), "{asked}");
-        assert!(asked.contains("Every --config shares the vault"), "{asked}");
-        assert_eq!(keys.reads(), reads, "a dialog");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `auth status` of an entry that does not read: it is there, and not signed

@@ -31,7 +31,13 @@ Report a vulnerability privately through GitHub's "Report a vulnerability"
   answer's body. The billing sign-in link, which signs in whoever opens it,
   is kept in memory only.
 - The config file (`0600`) holds the profile names and their storage names: no secret, no email,
-  no record.
+  no record. The first storage name written to it leaves a copy of the file as it
+  was beside it, `config.json.before-storage-names` (`0600` too), for going back to
+  a release before; it holds the same kind of content.
+- A release build keeps the vault's key only in the keychain. The tests' key in a
+  file (`CORDBLOOD_TEST_KEYS`) is in a build with the feature `test-keys` alone,
+  which no release has: `make smoke` checks that the binary does not hold the
+  variable.
 - Every write and removal of a sign-in holds one lock,
   `~/.config/cordblood/token-refresh.lock`. A renewal reads the stored sign-in
   again under it, and one for another account is refused with nothing sent.

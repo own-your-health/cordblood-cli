@@ -18,10 +18,11 @@ release:
 	@$(SIGN)
 
 test:
-	$(CARGO) test
+	$(CARGO) test --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets -- -D warnings
+	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy -- -D warnings
 
 fmt:
 	$(CARGO) fmt
@@ -48,12 +49,15 @@ dev:
 
 # Offline smoke test: no network, no real record, and never the real
 # keychain or vault: CORDBLOOD_KEYCHAIN_SERVICE makes the vault a test one
-# under target/smoke-config with its key in a file there, and
-# CORDBLOOD_TEST_ROOT points every service at a closed local port.
+# under target/smoke-config, its key the test service's (no command here
+# reads it), and CORDBLOOD_TEST_ROOT points every service at a closed local
+# port. A build without the feature `test-keys` has no way to keep a key in a
+# file: the binary does not hold its variable.
 SMOKE_CONFIG := $(CURDIR)/target/smoke-config
 HERMETIC := HOME=$(SMOKE_CONFIG)/home CORDBLOOD_KEYCHAIN_SERVICE=piekstra.cordblood.hermetic-tests XDG_CONFIG_HOME=$(SMOKE_CONFIG) \
 	CORDBLOOD_TEST_ROOT=http://127.0.0.1:9/
 smoke: build
+	@! grep -aq CORDBLOOD_TEST_KEYS target/debug/$(BIN)
 	@./target/debug/$(BIN) --version >/dev/null
 	@./target/debug/$(BIN) info >/dev/null
 	@./target/debug/$(BIN) completions bash >/dev/null

@@ -15,8 +15,6 @@ medical-common (`pk-med-*`), pinned to tags.
 | `src/cognito.rs` | The Cognito sign-in and renewal |
 | `src/http.rs` | The hosts, the test root override, one HTTP client |
 | `src/auth.rs` | `auth *`, and `Reader`: client API reads that renew the token |
-| `src/password_guard.rs` | What came of the last try of a stored password, and the one way to send it without a person. Knows no portal; the same file in other CLIs, until cli-common has it |
-| `src/reauth.rs` | One renewal per run. Goes at the next cli-common pin |
 | `src/session.rs` | The vault entries (the one seam that knows where secrets live) |
 | `src/cbr.rs` | The client API's answers: holder, enrollments, children, units; the certificate |
 | `src/billing.rs` | BillingPlatform: the sign-in link, the ledger, invoice PDFs |
@@ -59,11 +57,11 @@ toward the account's lock. Never retry a refused sign-in without a person:
 only `auth retry`, after asking (or with `--force`), sends a stored password
 that is on record, except one more try by a command, 15 minutes after a first
 try with no readable answer. A command signs in with the password at most
-once, and only after the refresh token is refused (`Reader`, `src/reauth.rs`),
+once, and only after the refresh token is refused (`Reader`, `pk_cli_auth::reauth::RunRenewal`),
 failed or not; `auth retry` sends it without trying the refresh token. That
 runs inside `LoginStore::renew`, which reads the stored sign-in again under
 the lock. The stored password goes through `send_password` only
-(`src/password_guard.rs`, which knows no portal), the certificate's sign-in at
+(`pk_cli_auth::password_guard`, which knows no portal), the certificate's sign-in at
 `www2` included, with a record of its own that stops that alone: it is on
 record before it is sent, and a try that did not sign in stops the next
 command. A try that was not judged stops nothing. A new answer of CBR is
@@ -74,8 +72,9 @@ cordblood's own to BillingPlatform.
 ## Tests are offline, always
 
 `cargo test` and `make verify` reach no CBR host and no keychain.
-`CORDBLOOD_KEYCHAIN_SERVICE` makes the vault a test one with its key in a
-file. `CORDBLOOD_TEST_ROOT` points every host at the mock in
+`CORDBLOOD_KEYCHAIN_SERVICE` makes the vault a test one, and with
+`CORDBLOOD_TEST_KEYS`, in a build with the feature `test-keys` (`make test`
+and `make lint` build with it; no release does), its key is a file. `CORDBLOOD_TEST_ROOT` points every host at the mock in
 `tests/support`, on 127.0.0.1. Its Cognito checks the SRP proof, so a wrong
 password is refused there as it is at CBR. Nothing a test runs opens a
 window or a dialog.
