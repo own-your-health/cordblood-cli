@@ -21,8 +21,8 @@ test:
 	$(CARGO) test --features test-keys
 
 lint:
-	$(CARGO) clippy --all-targets --features test-keys -- -D warnings
-	$(CARGO) clippy -- -D warnings
+	$(CARGO) clippy --locked --all-targets --features test-keys -- -D warnings
+	$(CARGO) clippy --locked -- -D warnings
 
 fmt:
 	$(CARGO) fmt
